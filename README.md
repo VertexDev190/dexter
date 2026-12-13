@@ -1,0 +1,119 @@
+# DEXTER — a disposal loop for GTA VI
+
+DEXTER turns the city into a night-shift job: pick a target, make it quiet, and get rid of every trace before the clock runs out.
+Clean work pays, sloppy work brings witnesses and police, and the money goes into the DEXTER MARKET.
+
+> Version **0.9.0-beta**. Menus in English and Turkish.
+
+## Requirements
+
+- GTA VI Xbox build **1.0.2.1**, running under **LARP** (or VIctory/darner).
+- Windows only.
+
+## Install
+
+Copy `dexter.dll` to the game's `mods\` folder. Done.
+
+On first start DEXTER writes `mods\dexter.ini` (settings, keys, progress) and `mods\dexter.log`.
+Language: the menu row **SETTINGS > DİL / LANGUAGE** (applies at once), or `lang=en` / `lang=tr` under `[hud]` in `dexter.ini`.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| F1 | Menu open / close |
+| F2 | HUD on / off |
+| F3 | Teleport to the kill room |
+| F4 | Set the kill room here |
+| Home | GPS to the kill room |
+| End | Seat the target in the car (rear) |
+| K | Pick the nearest NPC as target |
+| J | Action: SHRED / pick up / load / throw |
+| ← → ↑ ↓ Enter | Move in the menu, select |
+
+All keys can be changed in `dexter.ini` under `[keys]`. The host's own keys (F5–F10, F12, G, H, X) are left alone.
+
+## The loop
+
+1. **Set the room.** Stand where the work happens and press F4.
+2. **Pick a target.** K selects the nearest NPC. The clock starts.
+3. **Bring it in.** Seat it in the car (End) or teleport (F3), and finish it in the room.
+4. **SHRED.** J at the body turns it into 4 bags.
+5. **Move the bags.** Pick up, load the trunk, drive to the lake, load the boat.
+6. **Throw.** Head out on the boat and throw all 4 bags. That is one slay, and you get paid.
+
+Witnesses who see you within 20 m call the police, so work at night and keep your back to the wall.
+
+## Levels & Economy
+
+- **Levels 1–10.** One level every 3 slays. Higher levels bring more stars per witness, a longer police search, patrols, double contracts and a one-time achievement.
+- **Pay.** $250 per job, +$500 clean (no witness, no star), +$300 under 5 minutes, −$100 per witness, −$200 when late. Clean streaks multiply the pay x2, then x3.
+- **Random events.** Rain, rush client, special order, hot zone, quiet night: each changes the pay or the witness rules for one job.
+- **DEXTER MARKET.** Permanent gear (gloves, silencer, wide trunk, phone), weapon upgrades (knife, silenced pistol, rifle) and supplies (bribe, extra time, cleaner, insurance).
+- Records and the last victims are in the HISTORY tab. The full list is in `mods\dexter_history.txt`.
+
+## Screenshots
+
+![HUD, target picked](docs/screenshot-hud.png)
+*The HUD while a job is open: target, corpse, bag states, slays, level, police, gear.*
+
+![Bags, dock and boats](docs/screenshot-lake.png)
+*Four bags at the dock: pick up, load the trunk, drive to the water.*
+
+![DEXTER MARKET](docs/screenshot-market.png)
+*The MARKET tab: permanent gear, weapon upgrades, supplies.*
+
+## Known limitations
+
+- Only build 1.0.2.1 is supported. Other builds will not hook, and DEXTER stays read-only.
+- The overlay is a window above the game: use windowed or borderless mode. Exclusive fullscreen hides it.
+- Witness counting is a heuristic (distance, height, facing). Near water it can still count more peds than you see.
+- Police stars are set and cleared through the game. The game's own police can add stars on its own, outside DEXTER's rules.
+- If the game clock can not be read, it has to be confirmed once in the STATUS tab.
+- The history file keeps short ASCII Turkish tags (`sure`, `tanik`) in both languages.
+- The log (`dexter.log`) is English only, for debugging.
+
+## Disclaimer
+
+Grand Theft Auto, GTA VI and GTA V are trademarks of Take-Two Interactive and Rockstar Games.
+This project is not affiliated with or endorsed by them. No game files are included.
+
+---
+
+## Türkçe
+
+**DEXTER**, şehri bir gece vardiyasına çeviriyor: hedefi seç, sessizce hallet, süre bitmeden her izi yok et.
+Temiz iş para getirir. Dikkatsiz iş tanık ve polis getirir. Kazandığın para DEXTER MARKET'te harcanır.
+
+**Gereksinimler:** GTA VI Xbox build 1.0.2.1, LARP (ya da VIctory/darner) altında. Sadece Windows.
+
+**Kurulum:** `dexter.dll` dosyasını oyunun `mods\` klasörüne kopyala. Bu kadar.
+Dil: menüde **AYAR > DİL / LANGUAGE** satırı (anında uygulanır) ya da `dexter.ini` içinde `[hud]` altında `lang=tr` / `lang=en`.
+
+**Tuşlar:** F1 menü · F2 HUD · F3 odaya ışınla · F4 odayı kur · Home odaya GPS · End araca oturt · K hedef seç · J işlem (SHRED / al / koy / at).
+Hepsi `dexter.ini` içindeki `[keys]` bölümünden değiştirilebilir.
+
+**Döngü:**
+1. F4 ile odayı kur.
+2. K ile hedef seç; süre başlar.
+3. Hedefi odaya getir (End ile araba ya da F3 ile ışınlanma).
+4. J ile SHRED: ceset 4 torba olur.
+5. Torbaları bagaja koy, göle sür, tekneye yükle.
+6. Tekneyle açıl, 4 torbayı da at. Slay +1, para hesaba.
+
+**Seviye ve ekonomi:**
+- 10 seviye var, her 3 slay'de bir atlanır.
+- İş başına $250. Temiz iş +$500, 5 dakika altı +$300, tanık başına −$100, geç kalma −$200.
+- Temiz seri ödemeyi x2 ve x3 yapar.
+- Rastgele olaylar o işin kurallarını değiştirir.
+- Market'te kalıcı ekipman, silah yükseltmeleri ve sarf malzemeleri satılır.
+
+**Bilinen kısıtlar:**
+- Sadece 1.0.2.1 desteklenir.
+- Overlay pencereli ya da kenarlıksız modda görünür.
+- Tanık sayımı tahmine dayanır.
+- Oyunun kendi polisi DEXTER'dan bağımsız yıldız verebilir.
+- Log sadece İngilizce.
+
+**Yasal not:** Grand Theft Auto, GTA VI ve GTA V, Take-Two Interactive ve Rockstar Games'in ticari markalarıdır.
+Bu proje onlarla bağlantılı değildir ve onlar tarafından onaylanmamıştır. Hiçbir oyun dosyası içermez.

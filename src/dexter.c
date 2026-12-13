@@ -1,0 +1,2977 @@
+/* DEXTER - native DLL mod. Loaded by the host's mods\ loader.
+ * All game access is RVA-relative to the mapped *title image*, found by CALL
+ * signature, never by GetModuleHandle(NULL). Log lines are ASCII on purpose. */
+#define WIN32_LEAN_AND_MEAN
+#define PSAPI_VERSION 2
+#include <windows.h>
+#include <psapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include "dexter_logic.h"
+#include "dexter_ui.h"
+
+/* ------------------------------------------------------------------ RVAs */
+#define RVA_PLAYER        0x0ab56e38u
+#define RVA_CUR_VEHICLE   0x0ab760c8u
+#define RVA_PED_POOL      0x0abb6918u
+#define RVA_VEH_POOL      0x0abbe8c8u
+#define RVA_OBJ_POOL      0x0abbe2e8u
+#define RVA_WP_ACTIVE     0x09dd7d4du
+#define RVA_WP_POS        0x09dd7d60u
+#define RVA_GPS_ACTIVE    0x076d4d68u
+#define RVA_GPS_POS       0x076d4cf0u
+#define RVA_CAM           0x0a02cf40u
+#define RVA_CAM_FOV       0x0a02cf90u
+
+#define FN_TELEPORT       0x01caad90u
+#define FN_SEAT           0x04c03280u
+#define FN_PARAMS_INIT    0x0086e840u
+#define FN_CREATE_OBJ     0x01276fa0u
+#define FN_MODEL_ID       0x000bf810u
+#define FN_HEALTH_COMP    0x01a596c0u
+#define FN_IS_DEAD        0x04e3fa30u
+#define FN_DESTROY_PED    0x00cde330u
+
+static const struct { uint32_t cs, tgt; const char *name; } k_pairs[6] = {
+    { 0x00b0c9bdu, 0x02370f50u, "main_tick" },     /* primary: this one gets patched */
+    { 0x00b0bed4u, 0x00b0c990u, "pause_tick" },
+    { 0x00a81960u, 0x005489f0u, "camera_update" },
+    { 0x00dc3f9cu, 0x00dc3fb0u, "ped_factory" },
+    { 0x019e4ec8u, 0x02778520u, "dress_ped" },
+    { 0x04e3334bu, 0x04e333f0u, "skin_matrices" },
+};
+
+typedef void     (*fn_teleport_t)(uint64_t ped, float *pos4, float heading, uint8_t set_heading, uint8_t warp, uint8_t flag, uint8_t reset_cam);
+typedef uint64_t (*fn_seat_t)(uint64_t ped, uint64_t veh, uint8_t find_any, int32_t seat);
+typedef uint64_t (*fn_params_init_t)(void *params, uint64_t hash64, int32_t flags);
+typedef int32_t  (*fn_create_t)(void *params, void *a, void *b, void *c, void *d);
+typedef uint64_t (*fn_model_id_t)(uint64_t hash64, uint32_t *out, int32_t flag);
+typedef uint64_t (*fn_health_comp_t)(uint64_t ped);
+typedef uint8_t  (*fn_is_dead_t)(uint64_t ped);
+typedef void     (*fn_destroy_t)(uint64_t ped);
+#define GAMEFN(type, rva) ((type)(uintptr_t)(g_base + (rva)))
+
+/* bag model candidates, tried in order (small bag first) */
+static const char *const k_bag_names[] = {
+    "prop_rub_binbag_01", "prop_rub_binbag_03", "prop_rub_binbag_04", "prop_rub_binbag_05",
+    "prop_rub_binbag_06", "prop_rub_binbag_08", "prop_rub_binbag_sd_01", "prop_rub_binbag_sd_02",
+    "prop_ld_binbag_01", "prop_ld_rub_binbag_01", "prop_cs_rub_binbag_01", "prop_cs_street_binbag_01",
+    "p_binbag_01_s", "hei_prop_heist_binbag", "ng_proc_binbag_01a", "ng_proc_binbag_02a",
+    "prop_bin_bag_01", "prop_trash_bag_01", "prop_trashbag_01", "prop_garbage_bag_01",
+};
+
+/* host-owned keys (VODKA README): F5 F6 F7 F8 F9 F10 F12 G H X */
+static const int k_host_keys[] = { 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7B, 'G', 'H', 'X' };
+static const char *const k_key_ini[DX_K_COUNT] = {
+    "key_menu", "key_hud", "key_teleport", "key_room", "key_room_gps", "key_vehicle", "key_target", "key_action"
+};
+static const int k_key_default[DX_K_COUNT] = { 0x70, 0x71, 0x72, 0x73, 0x24, 0x23, 'K', 'J' };
+
+/* --------------------------------------------------------------- globals */
+static HMODULE g_self;
+static wchar_t g_ini[MAX_PATH], g_logpath[MAX_PATH], g_histpath[MAX_PATH];
+static FILE *g_log;
+static CRITICAL_SECTION g_log_cs, g_cfg_cs, g_snap_cs;
+static ULONGLONG g_t0;
+static volatile LONG g_quit;
+
+static volatile uint64_t g_base;
+static volatile LONG g_native_state = DX_NATIVE_SEARCH;
+static volatile LONG g_hooked;
+static uint8_t g_orig5[5];
+static volatile LONG g_tick_busy;
+static uint64_t g_ticks;
+
+static volatile LONG g_menu_open;
+static volatile LONG g_pending_action;
+
+static dx_snap g_snap;
+
+
+typedef struct {
+    int keys[DX_K_COUNT];
+    int hud_on;
+    float menu_scale;
+    int menu_pos;
+    int lang;                 /* DX_LANG_TR or DX_LANG_EN, ini [hud] lang=tr|en */
+    int room_set; dx_vec3 room;
+    int lake_set; dx_vec3 lake; float lake_radius;
+    int slay;
+    uint64_t bag_hash; char bag_name[64];
+    float target_radius, shred_radius, vehicle_radius, near_vehicle_radius;
+    int rear_seat;
+    float dead_health;
+    int spawn_dynamic;
+    float lake_min_dist;
+    float witness_radius;
+    int time_limit_min, night_only, night_start, night_end;
+    uint32_t clock_rva; int clock_order;
+    dx_stats stats;
+    int police_on, wanted_max, wanted_cut_min;
+    int carry_attach, carry_bone; dx_vec3 carry_off; float trunk_z, boat_z;
+    int cash, earned, best_pay, streak, best_streak, gear, bribes, insured, master;   /* [economy] */
+    int double_contract, patrol_pct, event_pct;
+    int weapon;   /* 0..DX_WEAPON_MAX */
+} dx_cfg;
+static dx_cfg g_cfg;
+
+/* ------------------------------------------------------------------- log */
+static void dlog(const char *fmt, ...) {
+    if (!g_log) return;
+    EnterCriticalSection(&g_log_cs);
+    fprintf(g_log, "[%9.3f] ", (double)(GetTickCount64() - g_t0) / 1000.0);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_log);
+    fflush(g_log);
+    LeaveCriticalSection(&g_log_cs);
+}
+
+static void key_name_a(int vk, char *out, size_t n) {
+    wchar_t w[16];
+    dx_key_name(vk, w, 16);
+    size_t i = 0;
+    for (; i + 1 < n && w[i]; i++) out[i] = (char)(w[i] < 128 ? w[i] : '?');
+    out[i] = 0;
+}
+
+/* --------------------------------------------------- guarded memory access */
+typedef struct { uint64_t lo, hi; DWORD prot; } rg_ent;
+static _Thread_local rg_ent t_rc[8];
+static _Thread_local int t_rc_next;
+
+static void mem_cache_reset(void) { memset(t_rc, 0, sizeof t_rc); t_rc_next = 0; }
+
+static int region_of(uint64_t a, uint64_t *lo, uint64_t *hi, DWORD *prot) {
+    for (int i = 0; i < 8; i++)
+        if (t_rc[i].hi && a >= t_rc[i].lo && a < t_rc[i].hi) {
+            *lo = t_rc[i].lo; *hi = t_rc[i].hi; *prot = t_rc[i].prot;
+            return 1;
+        }
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi)) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    *lo = (uint64_t)(uintptr_t)mbi.BaseAddress;
+    *hi = *lo + mbi.RegionSize;
+    *prot = mbi.Protect;
+    t_rc[t_rc_next].lo = *lo; t_rc[t_rc_next].hi = *hi; t_rc[t_rc_next].prot = *prot;
+    t_rc_next = (t_rc_next + 1) & 7;
+    return 1;
+}
+
+static int prot_readable(DWORD p) {
+    if (p & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+    p &= 0xFF;
+    return p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
+           p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+}
+static int prot_writable(DWORD p) {
+    if (p & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+    p &= 0xFF;
+    return p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE;
+}
+
+static int mem_check(uint64_t a, size_t n, int (*okp)(DWORD)) {
+    uint64_t end = a + n;
+    if (a < 0x10000 || n == 0 || end < a || end > 0x7FFFFFFFFFFFull) return 0;
+    while (a < end) {
+        uint64_t lo, hi;
+        DWORD pr;
+        if (!region_of(a, &lo, &hi, &pr) || !okp(pr)) return 0;
+        a = hi;
+    }
+    return 1;
+}
+
+static int rd(uint64_t a, void *out, size_t n) {
+    if (!mem_check(a, n, prot_readable)) return 0;
+    memcpy(out, (const void *)(uintptr_t)a, n);
+    return 1;
+}
+
+static int wr(uint64_t a, const void *src, size_t n) {
+    if (!mem_check(a, n, prot_readable)) return 0;
+    if (mem_check(a, n, prot_writable)) {
+        memcpy((void *)(uintptr_t)a, src, n);
+        return 1;
+    }
+    DWORD old;
+    if (!VirtualProtect((void *)(uintptr_t)a, n, PAGE_READWRITE, &old)) return 0;
+    memcpy((void *)(uintptr_t)a, src, n);
+    VirtualProtect((void *)(uintptr_t)a, n, old, &old);
+    mem_cache_reset();
+    return 1;
+}
+
+static int code_ok(uint32_t rva) {
+    uint8_t b;
+    return g_base && rd(g_base + rva, &b, 1);
+}
+
+/* ---------------------------------------------------------------- config */
+static float ini_f(const wchar_t *sec, const wchar_t *key, float def) {
+    wchar_t buf[64], d[32];
+    _snwprintf(d, 32, L"%g", def);
+    d[31] = 0;
+    GetPrivateProfileStringW(sec, key, d, buf, 64, g_ini);
+    return (float)_wtof(buf);
+}
+static int ini_i(const wchar_t *sec, const char *key, int def) {
+    wchar_t k[64];
+    MultiByteToWideChar(CP_ACP, 0, key, -1, k, 64);
+    return (int)GetPrivateProfileIntW(sec, k, def, g_ini);
+}
+static void ini_put(const wchar_t *sec, const wchar_t *key, const wchar_t *fmt, ...) {
+    wchar_t buf[128];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(buf, 128, fmt, ap);
+    va_end(ap);
+    buf[127] = 0;
+    WritePrivateProfileStringW(sec, key, buf, g_ini);
+}
+
+static void cfg_load(void) {
+    dx_cfg c;
+    memset(&c, 0, sizeof c);
+    for (int i = 0; i < DX_K_COUNT; i++) c.keys[i] = ini_i(L"keys", k_key_ini[i], k_key_default[i]);
+    c.hud_on = ini_i(L"hud", "hud_enabled", 0);
+    c.menu_scale = ini_f(L"hud", L"menu_scale", 1.0f);
+    if (c.menu_scale < 0.5f || c.menu_scale > 3.0f) c.menu_scale = 1.0f;
+    c.menu_pos = ini_i(L"hud", "menu_pos", 0) & 3;
+    {
+        wchar_t lb[16];
+        GetPrivateProfileStringW(L"hud", L"lang", L"tr", lb, 16, g_ini);
+        c.lang = (_wcsicmp(lb, L"en") == 0) ? DX_LANG_EN : DX_LANG_TR;
+    }
+    c.room_set = ini_i(L"room", "room_set", 0);
+    c.room = dx_v3(ini_f(L"room", L"room_x", 0), ini_f(L"room", L"room_y", 0), ini_f(L"room", L"room_z", 0));
+    c.lake_set = ini_i(L"lake", "lake_set", 0);
+    c.lake = dx_v3(ini_f(L"lake", L"lake_x", 0), ini_f(L"lake", L"lake_y", 0), ini_f(L"lake", L"lake_z", 0));
+    c.lake_radius = ini_f(L"lake", L"lake_radius", 60.0f);
+    c.slay = ini_i(L"state", "slay_count", 0);
+    {
+        wchar_t buf[64];
+        GetPrivateProfileStringW(L"state", L"bag_hash", L"0", buf, 64, g_ini);
+        c.bag_hash = wcstoull(buf, NULL, 0);
+        GetPrivateProfileStringW(L"state", L"bag_name", L"", buf, 64, g_ini);
+        WideCharToMultiByte(CP_ACP, 0, buf, -1, c.bag_name, 64, NULL, NULL);
+    }
+    c.target_radius = ini_f(L"tuning", L"target_radius", 25.0f);
+    c.shred_radius = ini_f(L"tuning", L"shred_radius", 3.0f);
+    c.vehicle_radius = ini_f(L"tuning", L"vehicle_radius", 15.0f);
+    c.near_vehicle_radius = ini_f(L"tuning", L"near_vehicle_radius", 6.0f);
+    c.rear_seat = ini_i(L"tuning", "rear_seat", 1);
+    c.dead_health = ini_f(L"tuning", L"dead_health", 0.0f);
+    c.spawn_dynamic = ini_i(L"tuning", "spawn_dynamic", 1);
+    c.lake_min_dist = ini_f(L"tuning", L"lake_min_dist", 30.0f);
+    c.witness_radius = ini_f(L"tuning", L"witness_radius", 20.0f);
+    c.time_limit_min = ini_i(L"rules", "time_limit_min", 10);
+    c.night_only = ini_i(L"rules", "night_only", 1);
+    c.night_start = ini_i(L"rules", "night_start", 20) % 24;
+    c.night_end = ini_i(L"rules", "night_end", 5) % 24;
+    c.clock_rva = (uint32_t)ini_i(L"clock", "clock_rva", 0);
+    c.clock_order = ini_i(L"clock", "clock_order", 0) & 1;
+    c.stats.done = ini_i(L"stats", "cycles_done", 0);
+    c.stats.late = ini_i(L"stats", "cycles_late", 0);
+    c.stats.best_s = (uint32_t)ini_i(L"stats", "best_seconds", 0);
+    c.stats.total_s = (uint32_t)ini_i(L"stats", "total_seconds", 0);
+    c.stats.clean = ini_i(L"stats", "cycles_clean", 0);
+    c.stats.hot = ini_i(L"stats", "cycles_wanted", 0);
+    c.stats.escapes = ini_i(L"stats", "escapes", 0);
+    c.stats.cancelled = ini_i(L"stats", "cycles_cancelled", 0);
+    c.police_on = ini_i(L"police", "police_on", 1);
+    c.wanted_max = ini_i(L"police", "wanted_max", 3);
+    if (c.wanted_max < 1 || c.wanted_max > 6) c.wanted_max = 3;   /* the game caps at 6 */
+    c.wanted_cut_min = ini_i(L"police", "wanted_cut_min", 1);   /* time limit minus this per star */
+    if (c.wanted_cut_min < 0 || c.wanted_cut_min > 5) c.wanted_cut_min = 1;
+    c.carry_attach = ini_i(L"carry", "carry_attach", 1);
+    c.carry_bone = ini_i(L"carry", "carry_bone", 0);   /* 0 = ped root; else a bone id for GET_PED_BONE_INDEX */
+    c.carry_off = dx_v3(ini_f(L"carry", L"hand_x", 0.32f), ini_f(L"carry", L"hand_y", 0.15f), ini_f(L"carry", L"hand_z", -0.30f));
+    c.trunk_z = ini_f(L"carry", L"trunk_z", 0.35f);
+    c.boat_z = ini_f(L"carry", L"boat_z", 0.60f);
+    c.cash = ini_i(L"economy", "cash", 0);
+    if (c.cash < 0) c.cash = 0;
+    c.earned = ini_i(L"economy", "earned_total", 0);
+    c.best_pay = ini_i(L"economy", "best_pay", 0);
+    c.streak = ini_i(L"economy", "clean_streak", 0);
+    c.best_streak = ini_i(L"economy", "best_streak", 0);
+    c.gear = ini_i(L"economy", "gear", 0) & ((1 << DX_GEAR_COUNT) - 1);
+    c.bribes = ini_i(L"economy", "bribes", 0);
+    c.insured = ini_i(L"economy", "insured", 0) != 0;
+    c.master = ini_i(L"economy", "master_badge", 0) != 0;
+    c.weapon = ini_i(L"economy", "weapon", 0);
+    if (c.weapon < 0 || c.weapon > DX_WEAPON_MAX) c.weapon = 0;
+    c.double_contract = ini_i(L"rules", "double_contract", 1);
+    c.patrol_pct = ini_i(L"rules", "patrol_chance", 25);
+    c.event_pct = ini_i(L"rules", "event_chance", 25);
+    EnterCriticalSection(&g_cfg_cs);
+    g_cfg = c;
+    LeaveCriticalSection(&g_cfg_cs);
+}
+
+static void cfg_save(void) {
+    dx_cfg c;
+    EnterCriticalSection(&g_cfg_cs);
+    c = g_cfg;
+    for (int i = 0; i < DX_K_COUNT; i++) {
+        wchar_t k[64];
+        MultiByteToWideChar(CP_ACP, 0, k_key_ini[i], -1, k, 64);
+        ini_put(L"keys", k, L"%d", c.keys[i]);
+    }
+    ini_put(L"hud", L"hud_enabled", L"%d", c.hud_on);
+    ini_put(L"hud", L"menu_scale", L"%.2f", c.menu_scale);
+    ini_put(L"hud", L"menu_pos", L"%d", c.menu_pos);
+    ini_put(L"hud", L"lang", L"%ls", c.lang == DX_LANG_EN ? L"en" : L"tr");
+    ini_put(L"room", L"room_set", L"%d", c.room_set);
+    ini_put(L"room", L"room_x", L"%.3f", c.room.x);
+    ini_put(L"room", L"room_y", L"%.3f", c.room.y);
+    ini_put(L"room", L"room_z", L"%.3f", c.room.z);
+    ini_put(L"lake", L"lake_set", L"%d", c.lake_set);
+    ini_put(L"lake", L"lake_x", L"%.3f", c.lake.x);
+    ini_put(L"lake", L"lake_y", L"%.3f", c.lake.y);
+    ini_put(L"lake", L"lake_z", L"%.3f", c.lake.z);
+    ini_put(L"lake", L"lake_radius", L"%.1f", c.lake_radius);
+    ini_put(L"state", L"slay_count", L"%d", c.slay);
+    ini_put(L"state", L"bag_hash", L"0x%llX", (unsigned long long)c.bag_hash);
+    ini_put(L"state", L"bag_name", L"%hs", c.bag_name);
+    ini_put(L"tuning", L"target_radius", L"%.1f", c.target_radius);
+    ini_put(L"tuning", L"shred_radius", L"%.1f", c.shred_radius);
+    ini_put(L"tuning", L"vehicle_radius", L"%.1f", c.vehicle_radius);
+    ini_put(L"tuning", L"near_vehicle_radius", L"%.1f", c.near_vehicle_radius);
+    ini_put(L"tuning", L"rear_seat", L"%d", c.rear_seat);
+    ini_put(L"tuning", L"dead_health", L"%.1f", c.dead_health);
+    ini_put(L"tuning", L"spawn_dynamic", L"%d", c.spawn_dynamic);
+    ini_put(L"tuning", L"lake_min_dist", L"%.1f", c.lake_min_dist);
+    ini_put(L"tuning", L"witness_radius", L"%.1f", c.witness_radius);
+    ini_put(L"rules", L"time_limit_min", L"%d", c.time_limit_min);
+    ini_put(L"rules", L"night_only", L"%d", c.night_only);
+    ini_put(L"rules", L"night_start", L"%d", c.night_start);
+    ini_put(L"rules", L"night_end", L"%d", c.night_end);
+    ini_put(L"clock", L"clock_rva", L"%u", c.clock_rva);
+    ini_put(L"clock", L"clock_order", L"%d", c.clock_order);
+    ini_put(L"stats", L"cycles_done", L"%d", c.stats.done);
+    ini_put(L"stats", L"cycles_late", L"%d", c.stats.late);
+    ini_put(L"stats", L"best_seconds", L"%u", c.stats.best_s);
+    ini_put(L"stats", L"total_seconds", L"%u", c.stats.total_s);
+    ini_put(L"stats", L"cycles_clean", L"%d", c.stats.clean);
+    ini_put(L"stats", L"cycles_wanted", L"%d", c.stats.hot);
+    ini_put(L"stats", L"escapes", L"%d", c.stats.escapes);
+    ini_put(L"stats", L"cycles_cancelled", L"%d", c.stats.cancelled);
+    ini_put(L"police", L"police_on", L"%d", c.police_on);
+    ini_put(L"police", L"wanted_max", L"%d", c.wanted_max);
+    ini_put(L"police", L"wanted_cut_min", L"%d", c.wanted_cut_min);
+    ini_put(L"carry", L"carry_attach", L"%d", c.carry_attach);
+    ini_put(L"carry", L"carry_bone", L"%d", c.carry_bone);
+    ini_put(L"carry", L"hand_x", L"%.2f", c.carry_off.x);
+    ini_put(L"carry", L"hand_y", L"%.2f", c.carry_off.y);
+    ini_put(L"carry", L"hand_z", L"%.2f", c.carry_off.z);
+    ini_put(L"carry", L"trunk_z", L"%.2f", c.trunk_z);
+    ini_put(L"carry", L"boat_z", L"%.2f", c.boat_z);
+    ini_put(L"economy", L"cash", L"%d", c.cash);
+    ini_put(L"economy", L"earned_total", L"%d", c.earned);
+    ini_put(L"economy", L"best_pay", L"%d", c.best_pay);
+    ini_put(L"economy", L"clean_streak", L"%d", c.streak);
+    ini_put(L"economy", L"best_streak", L"%d", c.best_streak);
+    ini_put(L"economy", L"gear", L"%d", c.gear);
+    ini_put(L"economy", L"bribes", L"%d", c.bribes);
+    ini_put(L"economy", L"insured", L"%d", c.insured);
+    ini_put(L"economy", L"master_badge", L"%d", c.master);
+    ini_put(L"economy", L"weapon", L"%d", c.weapon);
+    ini_put(L"rules", L"double_contract", L"%d", c.double_contract);
+    ini_put(L"rules", L"patrol_chance", L"%d", c.patrol_pct);
+    ini_put(L"rules", L"event_chance", L"%d", c.event_pct);
+    LeaveCriticalSection(&g_cfg_cs);
+}
+
+static void cfg_log_keys(void) {
+    char line[512];
+    int o = 0;
+    for (int i = 0; i < DX_K_COUNT; i++) {
+        char kn[16];
+        key_name_a(g_cfg.keys[i], kn, sizeof kn);
+        o += snprintf(line + o, sizeof line - o, "%s=%d(%s) ", k_key_ini[i], g_cfg.keys[i], kn);
+    }
+    dlog("keys: %s", line);
+    for (int i = 0; i < DX_K_COUNT; i++) {
+        for (int j = i + 1; j < DX_K_COUNT; j++)
+            if (g_cfg.keys[i] == g_cfg.keys[j])
+                dlog("WARN key clash: %s and %s both = %d", k_key_ini[i], k_key_ini[j], g_cfg.keys[i]);
+        for (size_t h = 0; h < sizeof k_host_keys / sizeof k_host_keys[0]; h++)
+            if (g_cfg.keys[i] == k_host_keys[h])
+                dlog("WARN %s = %d is a host (VODKA) hotkey", k_key_ini[i], g_cfg.keys[i]);
+    }
+}
+
+/* ------------------------------------------------------------ base search */
+#define DELTA_UNREADABLE INT64_MIN
+#define DELTA_NOT_CALL   (INT64_MIN + 1)
+
+static int check_pair(uint64_t base, int i, int64_t *delta) {
+    uint8_t b[5];
+    if (!rd(base + k_pairs[i].cs, b, 5)) { *delta = DELTA_UNREADABLE; return 0; }
+    if (b[0] != 0xE8) { *delta = DELTA_NOT_CALL; return 0; }
+    int32_t rel;
+    memcpy(&rel, b + 1, 4);
+    uint64_t dest = base + k_pairs[i].cs + 5 + (int64_t)rel;
+    *delta = (int64_t)((base + k_pairs[i].tgt) - dest);
+    return *delta == 0;
+}
+
+static int verify_base(uint64_t base, int log_it, const char *src) {
+    int64_t d[6];
+    int prim = check_pair(base, 0, &d[0]);
+    int sec = 0;
+    for (int i = 1; i < 6; i++) sec += check_pair(base, i, &d[i]);
+    int ok = prim || sec >= 2;
+    if (log_it || ok) {
+        char buf[400];
+        int o = 0;
+        for (int i = 0; i < 6; i++) {
+            if (d[i] == DELTA_UNREADABLE) o += snprintf(buf + o, sizeof buf - o, "%s=unreadable ", k_pairs[i].name);
+            else if (d[i] == DELTA_NOT_CALL) o += snprintf(buf + o, sizeof buf - o, "%s=notE8 ", k_pairs[i].name);
+            else o += snprintf(buf + o, sizeof buf - o, "%s=%lld ", k_pairs[i].name, (long long)d[i]);
+        }
+        dlog("  cand 0x%llx [%s] primary=%d secondary=%d/5 -> %s | deltas: %s", (unsigned long long)base, src, prim,
+             sec, ok ? "ACCEPT" : "reject", buf);
+    }
+    return ok;
+}
+
+#define MAX_CANDS 1024
+static uint64_t c_base[MAX_CANDS];
+static const char *c_src[MAX_CANDS];
+static int c_n;
+
+static void add_cand(uint64_t b, const char *src) {
+    if (!b) return;
+    for (int i = 0; i < c_n; i++)
+        if (c_base[i] == b) return;
+    if (c_n < MAX_CANDS) { c_base[c_n] = b; c_src[c_n] = src; c_n++; }
+}
+
+static int is_pe(uint64_t b) {
+    uint16_t mz;
+    uint32_t lfa, sig;
+    if (!rd(b, &mz, 2) || mz != 0x5A4D) return 0;
+    if (!rd(b + 0x3C, &lfa, 4) || lfa > 0x1000) return 0;
+    return rd(b + lfa, &sig, 4) && sig == 0x00004550;
+}
+
+static uint64_t find_base(int attempt) {
+    c_n = 0;
+    mem_cache_reset();
+    add_cand((uint64_t)(uintptr_t)GetModuleHandleW(NULL), "main_module");
+
+    HMODULE mods[1024];
+    DWORD need = 0;
+    if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need)) {
+        int n = (int)(need / sizeof(HMODULE));
+        if (n > 1024) n = 1024;
+        for (int pass = 0; pass < 2; pass++)
+            for (int i = 0; i < n; i++) {
+                wchar_t nm[MAX_PATH];
+                if (!GetModuleFileNameW(mods[i], nm, MAX_PATH)) continue;
+                _wcslwr(nm);
+                int pref = wcsstr(nm, L"game") || wcsstr(nm, L"gta") || wcsstr(nm, L"vodka");
+                if ((pass == 0) == (pref != 0)) add_cand((uint64_t)(uintptr_t)mods[i], pass == 0 ? "module_pref" : "module");
+            }
+    }
+    add_cand(0x140000000ull, "preferred_base");
+
+    /* full address-space walk for MZ/PE at allocation starts */
+    uint64_t a = 0x10000;
+    MEMORY_BASIC_INFORMATION mbi;
+    while (a < 0x7FFFFFFF0000ull && VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi)) {
+        uint64_t rb = (uint64_t)(uintptr_t)mbi.BaseAddress;
+        if (mbi.State == MEM_COMMIT && mbi.AllocationBase == mbi.BaseAddress && (rb & 0xFFFF) == 0 && is_pe(rb))
+            add_cand(rb, "address_walk");
+        uint64_t next = rb + mbi.RegionSize;
+        if (next <= a) break;
+        a = next;
+    }
+
+    int detail = attempt == 1 || attempt % 15 == 0;
+    if (detail) dlog("base search #%d: %d candidates", attempt, c_n);
+    for (int i = 0; i < c_n; i++)
+        if (verify_base(c_base[i], detail && (i < 8 || strcmp(c_src[i], "address_walk") != 0 || c_n < 40), c_src[i])) {
+            dlog("image base = 0x%llx (source %s, attempt %d)", (unsigned long long)c_base[i], c_src[i], attempt);
+            return c_base[i];
+        }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ hook */
+static void tick(void);
+static void tick_guarded(void) {
+    if (InterlockedCompareExchange(&g_tick_busy, 1, 0) != 0) return;
+    tick();
+    InterlockedExchange(&g_tick_busy, 0);
+}
+static void hook_cb(void) { tick_guarded(); }
+
+static uint8_t *alloc_near(uint64_t target) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uint64_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+    uint64_t base = target & ~(gran - 1);
+    for (uint64_t d = 0; d < 0x7FF00000ull; d += gran) {
+        for (int s = 0; s < 2; s++) {
+            if (s && d == 0) continue;
+            uint64_t a = s ? base - d : base + d;
+            if (s && d > base) continue;
+            if (a < 0x10000) continue;
+            MEMORY_BASIC_INFORMATION mbi;
+            if (!VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) || mbi.State != MEM_FREE) continue;
+            void *p = VirtualAlloc((void *)(uintptr_t)a, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            if (p) return (uint8_t *)p;
+        }
+    }
+    return NULL;
+}
+
+static int install_hook(void) {
+    uint64_t cs = g_base + k_pairs[0].cs, tgt = g_base + k_pairs[0].tgt;
+    uint8_t b[5];
+    if (!rd(cs, b, 5) || b[0] != 0xE8) { dlog("hook: callsite 0x%llx is not E8 - not patching", (unsigned long long)cs); return 0; }
+    int32_t rel;
+    memcpy(&rel, b + 1, 4);
+    if (cs + 5 + (int64_t)rel != tgt) {
+        dlog("hook: callsite decodes to 0x%llx, expected 0x%llx (another mod patched it?) - not patching",
+             (unsigned long long)(cs + 5 + (int64_t)rel), (unsigned long long)tgt);
+        return 0;
+    }
+    uint8_t *st = alloc_near(cs);
+    if (!st) { dlog("hook: no free page within 2GB of callsite"); return 0; }
+    int64_t srel = (int64_t)(uintptr_t)st - (int64_t)(cs + 5);
+    if (srel < INT32_MIN || srel > INT32_MAX) { dlog("hook: stub out of rel32 range"); VirtualFree(st, 0, MEM_RELEASE); return 0; }
+
+    /* sub rsp,38h | mov rax,orig | call rax | mov [rsp+28h],rax | mov rax,cb | call rax
+       | mov rax,[rsp+28h] | add rsp,38h | ret   (original return value preserved) */
+    uint8_t code[64];
+    int o = 0;
+    uint64_t orig = tgt, cb = (uint64_t)(uintptr_t)&hook_cb;
+    code[o++] = 0x48; code[o++] = 0x83; code[o++] = 0xEC; code[o++] = 0x38;
+    code[o++] = 0x48; code[o++] = 0xB8; memcpy(code + o, &orig, 8); o += 8;
+    code[o++] = 0xFF; code[o++] = 0xD0;
+    code[o++] = 0x48; code[o++] = 0x89; code[o++] = 0x44; code[o++] = 0x24; code[o++] = 0x28;
+    code[o++] = 0x48; code[o++] = 0xB8; memcpy(code + o, &cb, 8); o += 8;
+    code[o++] = 0xFF; code[o++] = 0xD0;
+    code[o++] = 0x48; code[o++] = 0x8B; code[o++] = 0x44; code[o++] = 0x24; code[o++] = 0x28;
+    code[o++] = 0x48; code[o++] = 0x83; code[o++] = 0xC4; code[o++] = 0x38;
+    code[o++] = 0xC3;
+    memcpy(st, code, o);
+    DWORD old;
+    VirtualProtect(st, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), st, o);
+
+    memcpy(g_orig5, b, 5);
+    if (!VirtualProtect((void *)(uintptr_t)cs, 5, PAGE_EXECUTE_READWRITE, &old)) { dlog("hook: VirtualProtect failed %lu", GetLastError()); return 0; }
+    int32_t r32 = (int32_t)srel;
+    memcpy((void *)(uintptr_t)(cs + 1), &r32, 4);
+    VirtualProtect((void *)(uintptr_t)cs, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)cs, 5);
+    mem_cache_reset();
+
+    uint8_t chk[5];
+    rd(cs, chk, 5);
+    int32_t r2;
+    memcpy(&r2, chk + 1, 4);
+    dlog("hook: installed at 0x%llx -> stub 0x%llx (orig 0x%llx, cb 0x%llx) readback_ok=%d", (unsigned long long)cs,
+         (unsigned long long)(uintptr_t)st, (unsigned long long)orig, (unsigned long long)cb,
+         chk[0] == 0xE8 && cs + 5 + (int64_t)r2 == (uint64_t)(uintptr_t)st);
+    return 1;
+}
+
+/* ----------------------------------------------------------------- state */
+typedef struct { int kind; uint64_t at; uint64_t ent; dx_vec3 expect; int bag; } dx_probe;
+enum { PROBE_NONE, PROBE_TELEPORT, PROBE_SEAT };
+
+static struct {
+    uint64_t player; dx_vec3 ppos; int ppos_ok;
+    uint64_t cur_veh; int in_boat;
+    uint64_t target; uint32_t target_id; uint64_t target_vt;
+    float target_health; int health_ok; int dead; int probed;
+    dx_vec3 target_last; uint64_t tp_until; uint64_t last_comp; float last_hp; int last_hp_ok;
+    int bag_list_done; int selftest_done; int hash_wide;
+    int corpse; dx_vec3 corpse_pos;
+    dx_bag bags[DX_BAGS];
+    dx_chain chain;
+    int witnesses, wit_max;
+    int cyc_on, cyc_late; double cyc_elapsed; LARGE_INTEGER cyc_qpc;
+    int clock_ok, hh, mm, clock_bad, clock_native; int cand_gs[6];
+    uint64_t police_check_at; int wanted_cur, wanted_score, wit_game, wanted_prev;
+    int cyc_stars, cyc_score;          /* most stars / highest wanted score seen in this cycle */
+    wchar_t toast[96]; uint64_t toast_until; uint64_t cancel_arm;
+    int att[DX_BAGS];                  /* bag attached to: 0 nothing, 1 hand, 2 car, 3 boat */
+    uint64_t att_check_at;
+    int event, contracts_need, contracts_done, extra_min;   /* this job: random event, targets, bought minutes */
+    uint64_t patrol_at; dx_vec3 patrol_pos; int patrol_warned;
+    wchar_t toast2[96]; int toast2_s; int last_pay;
+    uint64_t bribe_check_at, bribe_restore_at; int bribe_max, bribe_stage;
+    int clr_kind, no_escape;               /* clear in progress: 1 bribe, 2 fled */
+    uint64_t flee_until; dx_vec3 flee_pos;  /* level 1-2: run DX_FLEE_RANGE away in time and the star goes */
+    uint64_t search_until; int search_used; /* level 5+: stars lost too soon come back once */
+    uint64_t track_until; uint32_t scan_cursor;
+    uint32_t bag_model_id; int bag_model_ok;
+    int cam_mode; int cam_ok; dx_cam cam; uint64_t cam_fail_logged;
+    dx_probe probes[8];
+    int prev_keys[DX_K_COUNT];
+    uint64_t action_at;   /* tick of the last accepted action key */
+    wchar_t hint[96];
+} S;
+static void police_react(const char *why);
+static int has_gear(int g);
+static int level_now(void);
+
+static void add_probe(int kind, uint64_t ent, dx_vec3 expect, int bag) {
+    for (int i = 0; i < 8; i++)
+        if (S.probes[i].kind == PROBE_NONE) {
+            S.probes[i].kind = kind; S.probes[i].at = g_ticks + 30; S.probes[i].ent = ent;
+            S.probes[i].expect = expect; S.probes[i].bag = bag;
+            return;
+        }
+}
+
+
+static int natives(void) { return g_native_state == DX_NATIVE_HOOKED; }
+
+static void clear_target(const char *why) {
+    if (S.target) dlog("target cleared (%s)", why);
+    S.target = 0; S.target_id = 0; S.target_vt = 0;
+    S.health_ok = 0; S.dead = 0; S.probed = 0;
+    S.last_comp = 0; S.last_hp = 0; S.last_hp_ok = 0; S.tp_until = 0;
+}
+
+/* id/vtable mismatch alone is not proof the ped is gone: a warp can re-key it.
+   Keep it when the vtable is the same and the position is continuous. */
+static void check_target(void) {
+    uint32_t id = 0;
+    uint64_t vt = 0;
+    dx_vec3 p;
+    int rid = rd(S.target + DX_ENT_ID, &id, 4), rvt = rd(S.target, &vt, 8);
+    int pok = dx_ent_pos(rd, S.target, &p);
+    if (rid && rvt && id == S.target_id && vt == S.target_vt) {
+        if (pok) S.target_last = p;
+        return;
+    }
+    float moved = pok ? dx_dist(p, S.target_last) : -1.0f;
+    int near_room = pok && g_cfg.room_set && g_ticks < S.tp_until && dx_dist(p, g_cfg.room) < 10.0f;
+    /* log 2: a warp swaps the vtable (state class change) while the id stays - keep when either matches */
+    int keep = rid && rvt && id != 0 && (vt == S.target_vt || id == S.target_id) && pok && (moved < 10.0f || near_room);
+    dlog("target check: id %u->%u vt 0x%llx->0x%llx pos_ok=%d moved=%.1f near_room=%d -> %s", S.target_id, id,
+         (unsigned long long)S.target_vt, (unsigned long long)vt, pok, moved, near_room, keep ? "KEEP" : "DROP");
+    if (keep) {
+        S.target_id = id;
+        S.target_vt = vt;
+        S.target_last = p;
+    } else
+        clear_target("entity gone / slot reused");
+}
+
+/* --------------------------------------------------------------- markers */
+static void set_marker(uint32_t rva_active, uint32_t rva_pos, dx_vec3 p, const char *what) {
+    float v[3] = { p.x, p.y, p.z }, rb[3] = { 0, 0, 0 };
+    uint8_t one = 1, act = 0;
+    int ok = wr(g_base + rva_pos, v, 12) && wr(g_base + rva_active, &one, 1);
+    rd(g_base + rva_pos, rb, 12);
+    rd(g_base + rva_active, &act, 1);
+    dlog("%s marker: write_ok=%d readback active=%u pos=(%.1f %.1f %.1f)", what, ok, act, rb[0], rb[1], rb[2]);
+}
+
+/* ------------------------------------------------------------ pool helpers */
+static int filter_not_boat(dx_read_fn r, uint64_t e, void *u) { (void)u; return !dx_vehicle_is_boat(r, e); }
+
+static int open_pool(uint32_t rva, dx_pool *p, const char *name) {
+    int r = dx_pool_open(rd, g_base + rva, p);
+    if (r != 1) {
+        static uint64_t last[3];
+        int idx = rva == RVA_PED_POOL ? 0 : rva == RVA_VEH_POOL ? 1 : 2;
+        if (g_ticks - last[idx] > 600 || !last[idx]) {
+            dlog("%s pool: %s (pool=0x%llx storage=0x%llx elem=%u max=%u mask=0x%x)", name,
+                 r == 0 ? "empty/not created yet" : "layout looks wrong", (unsigned long long)p->pool,
+                 (unsigned long long)p->storage, p->elem, p->max, p->mask);
+            last[idx] = g_ticks ? g_ticks : 1;
+        }
+    }
+    return r == 1;
+}
+
+/* ------------------------------------------------------------- health */
+static void update_health(int force_log) {
+    if (!S.target || !natives() || !code_ok(FN_HEALTH_COMP)) { S.health_ok = 0; return; }
+    uint64_t comp = GAMEFN(fn_health_comp_t, FN_HEALTH_COMP)(S.target);
+    float hp = 0;
+    int ok = 0;
+    if (comp && rd(comp + 0x40, &hp, 4)) {
+        if (isfinite(hp) && hp > -1000.0f && hp < 100000.0f) ok = 1;
+        else {
+            uint32_t u;
+            if (rd(comp + 0x40, &u, 4) && u <= 100000) { hp = (float)u; ok = 1; }
+        }
+    }
+    uint8_t nd = 0xFF;
+    int dead;
+    if (ok) dead = hp <= g_cfg.dead_health;
+    else {
+        if (code_ok(FN_IS_DEAD)) nd = GAMEFN(fn_is_dead_t, FN_IS_DEAD)(S.target);
+        dead = nd == 1;
+    }
+    if (!S.probed || force_log) {
+        if (nd == 0xFF && code_ok(FN_IS_DEAD)) nd = GAMEFN(fn_is_dead_t, FN_IS_DEAD)(S.target);
+        dlog("probe target=0x%llx comp=0x%llx health_ok=%d health=%.1f native_dead=%u dead_threshold=%.1f -> dead=%d",
+             (unsigned long long)S.target, (unsigned long long)comp, ok, hp, nd, g_cfg.dead_health, dead);
+        S.probed = 1;
+    }
+    if ((comp != 0) != (S.last_comp != 0) || ok != S.last_hp_ok || (ok && fabsf(hp - S.last_hp) >= 1.0f)) {
+        dlog("health #%u: comp 0x%llx->0x%llx ok %d->%d hp %.1f->%.1f", S.target_id, (unsigned long long)S.last_comp,
+             (unsigned long long)comp, S.last_hp_ok, ok, S.last_hp, hp);
+        S.last_comp = comp; S.last_hp_ok = ok; S.last_hp = hp;
+    }
+    if (dead != S.dead) dlog("target #%u %s (health=%.1f ok=%d)", S.target_id, dead ? "DIED" : "alive again", hp, ok);
+    if (dead && !S.dead) police_react("kill");
+    S.health_ok = ok;
+    S.target_health = hp;
+    S.dead = dead;
+}
+
+/* ------------------------------------------------------------ bag model */
+static int model_id_for(uint64_t hash, uint32_t *id) {
+    if (!code_ok(FN_MODEL_ID)) return 0;
+    uint32_t v = 0xFFFFFFFFu;
+    GAMEFN(fn_model_id_t, FN_MODEL_ID)(hash, &v, 0);
+    if ((v & 0x3FFFFF) != 0x3FFFFF) { *id = v; return 1; }
+    v = 0xFFFFFFFFu;
+    GAMEFN(fn_model_id_t, FN_MODEL_ID)(hash, &v, 1);
+    if ((v & 0x3FFFFF) != 0x3FFFFF) { *id = v; return 1; }
+    return 0;
+}
+
+/* Falsify the lookup itself: hashes of models that are certainly loaded must resolve. */
+static void model_selftest(void) {
+    if (S.selftest_done) return;
+    S.selftest_done = 1;
+    uint64_t ents[3] = { S.player, S.cur_veh, 0 };
+    const char *names[3] = { "player", "cur_vehicle", "nearest_object" };
+    if (S.ppos_ok) {
+        dx_pool p;
+        if (dx_pool_open(rd, g_base + RVA_OBJ_POOL, &p) == 1) ents[2] = dx_nearest(rd, &p, S.ppos, 30.0f, 0, NULL, NULL, NULL);
+    }
+    for (int i = 0; i < 3; i++) {
+        uint64_t h = 0;
+        uint32_t id = 0;
+        if (!ents[i]) { dlog("selftest %s: none", names[i]); continue; }
+        if (!dx_ent_model_hash(rd, ents[i], &h)) { dlog("selftest %s ent=0x%llx: hash unreadable", names[i], (unsigned long long)ents[i]); continue; }
+        int ok = model_id_for(h, &id);
+        if (ok && (h >> 32)) S.hash_wide = 1;
+        dlog("selftest %s ent=0x%llx hash64=0x%016llx upper32=%s -> model_id %s 0x%x", names[i], (unsigned long long)ents[i],
+             (unsigned long long)h, (h >> 32) ? "NONZERO" : "zero", ok ? "VALID" : "invalid", id);
+    }
+}
+
+static int ensure_bag_model(void) {
+    if (S.bag_model_ok) return 1;
+    uint32_t id;
+    model_selftest();
+    if (g_cfg.bag_hash) {
+        if (model_id_for(g_cfg.bag_hash, &id)) {
+            S.bag_model_id = id; S.bag_model_ok = 1;
+            dlog("bag model from ini: %s (0x%llx) id=0x%x", g_cfg.bag_name, (unsigned long long)g_cfg.bag_hash, id);
+            return 1;
+        }
+        dlog("bag model from ini 0x%llx is invalid now, searching list", (unsigned long long)g_cfg.bag_hash);
+    }
+    if (S.bag_list_done) {
+        dlog("shred: no bag model (name list already tried this session) - use menu TASIMA > clone");
+        return 0;
+    }
+    S.bag_list_done = 1;
+    if (S.hash_wide) {
+        dlog("model hashes are 64-bit (selftest: VALID ids with nonzero upper32) - joaat32 name list cannot match, skipped. "
+             "Look at a bag and use menu TASIMA > 'Baktigin objeyi torba yap'");
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof k_bag_names / sizeof k_bag_names[0]; i++) {
+        uint32_t h = dx_joaat(k_bag_names[i]);
+        uint64_t hx = (uint64_t)(int64_t)(int32_t)h;  /* sign-extended form */
+        int got = model_id_for((uint64_t)h, &id);
+        if (!got && model_id_for(hx, &id)) { got = 1; dlog("note: %s resolved only sign-extended", k_bag_names[i]); }
+        if (got) {
+            dlog("model bulundu! %s (0x%08x) id=0x%x", k_bag_names[i], h, id);
+            EnterCriticalSection(&g_cfg_cs);
+            g_cfg.bag_hash = h;
+            snprintf(g_cfg.bag_name, sizeof g_cfg.bag_name, "%s", k_bag_names[i]);
+            LeaveCriticalSection(&g_cfg_cs);
+            cfg_save();
+            S.bag_model_id = id; S.bag_model_ok = 1;
+            return 1;
+        }
+        dlog("denendi: %s (0x%08x / 0x%016llx)", k_bag_names[i], h, (unsigned long long)hx);
+    }
+    dlog("no bag model found in list - look at a bag and use menu TASIMA > 'Baktigin objeyi torba yap'");
+    return 0;
+}
+
+static void clone_bag_model(void) {
+    if (!natives() || !S.ppos_ok) { dlog("clone: needs hook + player"); return; }
+    float f[3];
+    if (!rd(S.player + DX_ENT_FWD, f, 12)) { dlog("clone: forward vector unreadable"); return; }
+    dx_vec3 fwd = dx_v3(f[0], f[1], f[2]);
+    dx_pool p;
+    if (!open_pool(RVA_OBJ_POOL, &p, "object")) return;
+    uint64_t best = 0;
+    float bs = -1;
+    int seen = 0;
+    for (uint32_t i = 0; i < p.max; i++) {
+        uint64_t e;
+        dx_vec3 pos;
+        if (!dx_pool_get(rd, &p, i, &e) || !dx_ent_pos(rd, e, &pos)) continue;
+        seen++;
+        float sc = dx_look_score(S.ppos, fwd, pos, 7.0f, 0.55f);
+        if (sc > bs) { bs = sc; best = e; }
+    }
+    uint64_t h = 0;
+    uint32_t id;
+    if (!best || !dx_ent_model_hash(rd, best, &h)) { dlog("clone: no object in front (objects seen=%d)", seen); return; }
+    if (!model_id_for(h, &id)) { dlog("clone: object 0x%llx hash 0x%llx has no valid model id", (unsigned long long)best, (unsigned long long)h); return; }
+    EnterCriticalSection(&g_cfg_cs);
+    g_cfg.bag_hash = h;
+    snprintf(g_cfg.bag_name, sizeof g_cfg.bag_name, "clone_0x%llx", (unsigned long long)h);
+    LeaveCriticalSection(&g_cfg_cs);
+    cfg_save();
+    S.bag_model_id = id; S.bag_model_ok = 1; S.bag_list_done = 0;
+    dlog("clone: bag model = 0x%llx id=0x%x (dot=%.2f objects seen=%d)", (unsigned long long)h, id, bs, seen);
+}
+
+/* ---------------------------------------------------------------- spawn */
+/* create_object reads args 2..5 as 32-byte blocks (vmovups ymm0,[reg]) - they are pointers to
+   zeroed 32-byte blocks, NOT null (crash log 3: AV reading 0x0 at FN_CREATE_OBJ+0x17).
+   params live in static slots in case the object worker reads them after we return. */
+static _Alignas(32) uint8_t g_zero32[4][32];
+static _Alignas(16) uint8_t g_prm[8][0x100];
+static int g_prm_next;
+
+static int spawn_object(uint64_t hash, uint32_t model_id, dx_vec3 p) {
+    if (!code_ok(FN_PARAMS_INIT) || !code_ok(FN_CREATE_OBJ)) return 0;
+    uint8_t *prm = g_prm[g_prm_next];
+    g_prm_next = (g_prm_next + 1) & 7;
+    memset(prm, 0, 0x100);
+    memset(g_zero32, 0, sizeof g_zero32);
+    dlog("spawn: init params hash=0x%llx", (unsigned long long)hash);
+    GAMEFN(fn_params_init_t, FN_PARAMS_INIT)(prm, hash, 5);
+    float basis[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    float pos[4] = { p.x, p.y, p.z, 0 };
+    uint32_t two = 2;
+    memcpy(prm + 0x00, basis, sizeof basis);
+    memcpy(prm + 0x30, pos, sizeof pos);
+    memcpy(prm + 0x40, &two, 4);
+    memcpy(prm + 0x4c, &model_id, 4);
+    memset(prm + 0x6c, 0, 4);  /* owning scrThreadId MUST stay zero */
+    prm[0x91] |= 1;
+    prm[0x92] = (uint8_t)((prm[0x92] & 0xF6) | (g_cfg.spawn_dynamic ? 1 : 0));
+    dlog("spawn: create");
+    int32_t req = GAMEFN(fn_create_t, FN_CREATE_OBJ)(prm, g_zero32[0], g_zero32[1], g_zero32[2], g_zero32[3]);
+    dlog("spawn hash=0x%llx id=0x%x at (%.1f %.1f %.1f) req=%d", (unsigned long long)hash, model_id, p.x, p.y, p.z, req);
+    return req != -1;
+}
+
+/* -------------------------------------------- bag carry chain (mod-driven)
+ * The game has no carry interaction for these props, so J does it:
+ * pick up -> trunk -> take out -> boat -> throw (dx_interact in dexter_logic.h).
+ * Carried bags are moved by writing their position every tick. */
+static int veh_class(uint64_t v) {
+    uint64_t mi;
+    uint8_t c;
+    if (!v || !rd(v + DX_ENT_MODEL, &mi, 8) || mi < 0x10000 || !rd(mi + DX_MI_VCLASS, &c, 1)) return -1;
+    return c;
+}
+
+/* write a world position, keeping the object's current sector when possible */
+static int write_ent_pos(uint64_t e, dx_vec3 w) {
+    uint32_t raw[4];
+    if (!e || !rd(e + DX_ENT_POS, raw, 16)) return 0;
+    int16_t sx = (int16_t)(raw[3] & 0xFFFFu), sy = (int16_t)(raw[3] >> 16);
+    float lx = w.x - (float)sx * DX_SECTOR, ly = w.y - (float)sy * DX_SECTOR;
+    if (fabsf(lx) > 256.0f || fabsf(ly) > 256.0f) dx_encode_pos(w, raw);
+    else { memcpy(&raw[0], &lx, 4); memcpy(&raw[1], &ly, 4); memcpy(&raw[2], &w.z, 4); }
+    return wr(e + DX_ENT_POS, raw, 16);
+}
+
+static int bag_alive(const dx_bag *b) {
+    uint32_t id;
+    return b->ent && rd(b->ent + DX_ENT_ID, &id, 4) && id == b->ent_id;
+}
+
+static int ent_fwd(uint64_t e, dx_vec3 *f) {
+    float v[3];
+    if (!e || !rd(e + DX_ENT_FWD, v, 12)) return 0;
+    *f = dx_v3(v[0], v[1], v[2]);
+    return isfinite(v[0]) && isfinite(v[1]) && dx_len(*f) > 0.1f;
+}
+
+/* right after SHRED: bind the spawned objects to the four bags (3 m of the planned spot) */
+static void track_bags(void) {
+    int need = 0;
+    for (int i = 0; i < DX_BAGS; i++) need |= !S.bags[i].ent && S.bags[i].state == DX_BAG_YERDE;
+    if (!need || g_ticks > S.track_until || !g_cfg.bag_hash) return;
+    dx_pool p;
+    if (!open_pool(RVA_OBJ_POOL, &p, "object")) return;
+    for (uint32_t k = 0; k < 512; k++) {
+        uint32_t i = (S.scan_cursor + k) % p.max;
+        uint64_t e, h;
+        dx_vec3 pos;
+        if (!dx_pool_get(rd, &p, i, &e) || !dx_ent_model_hash(rd, e, &h) || h != g_cfg.bag_hash) continue;
+        if (!dx_ent_pos(rd, e, &pos)) continue;
+        int taken = 0;
+        for (int b = 0; b < DX_BAGS; b++) taken |= S.bags[b].ent == e;
+        if (taken) continue;
+        for (int b = 0; b < DX_BAGS; b++) {
+            dx_bag *x = &S.bags[b];
+            if (x->ent || x->state != DX_BAG_YERDE) continue;
+            float d = dx_dist(pos, x->pos);
+            if (d > 3.0f) continue;
+            x->ent = e;
+            rd(e + DX_ENT_ID, &x->ent_id, 4);
+            x->pos = pos;
+            dlog("bag %d tracked: obj=0x%llx id=%u dist_from_plan=%.2f", b + 1, (unsigned long long)e, x->ent_id, d);
+            break;
+        }
+    }
+    S.scan_cursor = (S.scan_cursor + 512) % p.max;
+}
+
+static void bag_pos_now(dx_bag *b) {
+    dx_vec3 p;
+    if (bag_alive(b) && dx_ent_pos(rd, b->ent, &p)) b->pos = p;
+}
+
+static void hide_bag(int i, const char *where) {
+    dx_bag *b = &S.bags[i];
+    if (!bag_alive(b)) { dlog("bag %d -> %s (no object, logical only)", i + 1, where); return; }
+    dx_vec3 p = b->pos;
+    p.z = -200.0f;
+    int ok = write_ent_pos(b->ent, p);
+    dlog("bag %d -> %s: hidden write_ok=%d", i + 1, where, ok);
+}
+
+static dx_ictx build_ictx(void) {
+    dx_ictx c;
+    memset(&c, 0, sizeof c);
+    c.carrying = dx_bag_first(S.bags, DX_BAG_ELDE);
+    c.ground_bag = -1;
+    c.lake_min = g_cfg.lake_min_dist;
+    c.carry_cap = has_gear(DX_G_SPEED) ? 2 : 1;
+    float trange = DX_TRUNK_RANGE + (has_gear(DX_G_TRUNK) ? DX_TRUNK_REACH : 0.0f);   /* wide trunk: load from further away */
+    c.corpse_ready = S.target && S.dead && S.ppos_ok && !dx_bags_active(S.bags) &&
+                     dx_dist(S.ppos, S.corpse_pos) <= g_cfg.shred_radius;
+    if (!S.ppos_ok) return c;
+    float bd = DX_PICK_RANGE;
+    for (int i = 0; i < DX_BAGS; i++) {
+        if (S.bags[i].state != DX_BAG_YERDE) continue;
+        bag_pos_now(&S.bags[i]);
+        float d = dx_dist(S.ppos, S.bags[i].pos);
+        if (d <= bd) { bd = d; c.ground_bag = i; }
+    }
+    if (!S.cur_veh) {
+        dx_pool vp;
+        int have_pool = open_pool(RVA_VEH_POOL, &vp, "vehicle");
+        dx_vec3 vpos, vf;
+        if (S.chain.car) {
+            if (dx_ent_pos(rd, S.chain.car, &vpos) && ent_fwd(S.chain.car, &vf) && dx_is_behind(S.ppos, vpos, vf, trange))
+                c.veh_behind = S.chain.car;
+        } else if (have_pool) {
+            float best = trange;
+            for (uint32_t s = 0; s < vp.max; s++) {
+                uint64_t v;
+                if (!dx_pool_get(rd, &vp, s, &v) || !dx_ent_pos(rd, v, &vpos) || !ent_fwd(v, &vf)) continue;
+                float d = dx_dist(S.ppos, vpos);
+                if (d < best && dx_is_behind(S.ppos, vpos, vf, trange)) { best = d; c.veh_behind = v; }
+            }
+        }
+        if (have_pool) {
+            float best = DX_BOAT_RANGE;
+            for (uint32_t s = 0; s < vp.max; s++) {
+                uint64_t v;
+                if (!dx_pool_get(rd, &vp, s, &v) || v == S.chain.car || !dx_ent_pos(rd, v, &vpos)) continue;
+                float d = dx_dist(S.ppos, vpos);
+                if (d < best) { best = d; c.veh_near = v; }
+            }
+        }
+    } else if (S.cur_veh != S.chain.car) {
+        c.veh_near = S.cur_veh;   /* sitting in it (the boat) */
+    }
+    if (S.chain.boat && S.chain.boat_loaded) {
+        dx_vec3 bp;
+        if (dx_ent_pos(rd, S.chain.boat, &bp)) c.boat_travel = dx_dist(bp, S.chain.boat_load);
+    }
+    return c;
+}
+
+/* ------------------------------------------------------------- witnesses */
+static int ped_alive(dx_read_fn r, uint64_t e, void *user) {
+    (void)r; (void)user;
+    if (!natives() || !code_ok(FN_HEALTH_COMP)) return 1;
+    uint64_t comp = GAMEFN(fn_health_comp_t, FN_HEALTH_COMP)(e);
+    float hp;
+    if (!comp || !rd(comp + 0x40, &hp, 4) || !isfinite(hp)) return 1;   /* no health comp = never hurt = alive */
+    return hp > g_cfg.dead_health;
+}
+
+/* a witness is alive and looks at the player (a crowd behind you does not count) */
+typedef struct { int inrange, dead, back, nodir, level; uint64_t seen_model, low_model; float low_dz; } wit_tally;
+static int witness_ok(dx_read_fn r, uint64_t e, void *user) {
+    wit_tally *t = (wit_tally *)user;
+    t->inrange++;
+    if (!ped_alive(r, e, NULL)) { t->dead++; return 0; }
+    dx_vec3 pos, f;
+    if (!dx_ent_pos(r, e, &pos) || !ent_fwd(e, &f)) { t->nodir++; return 0; }
+    if (!dx_same_level(pos.z, S.ppos.z)) {
+        if (!t->level) { dx_ent_model_hash(r, e, &t->low_model); t->low_dz = pos.z - S.ppos.z; }
+        t->level++;
+        return 0;
+    }
+    if (!dx_facing(pos, f, S.ppos, DX_WITNESS_DOT)) { t->back++; return 0; }
+    if (!t->seen_model) dx_ent_model_hash(r, e, &t->seen_model);
+    return 1;
+}
+
+static void update_witnesses(void) {
+    int busy = S.target || dx_bags_active(S.bags);
+    if (!busy || !S.ppos_ok) { S.witnesses = 0; return; }
+    dx_pool p;
+    if (!open_pool(RVA_PED_POOL, &p, "ped")) return;
+    float rad = g_cfg.witness_radius * (float)dx_events[S.cyc_on ? S.event : 0].wit_radius_pct / 100.0f *
+                (float)dx_weapon_wit_pct[g_cfg.weapon] / 100.0f;   /* a quieter weapon is seen from less far */
+    wit_tally t;
+    memset(&t, 0, sizeof t);
+    int n = dx_count_near(rd, &p, S.ppos, rad, S.player, S.target, witness_ok, &t);
+    if (n != S.witnesses)
+        dlog("witnesses: %d -> %d within %.0f m looking at you (near %d: dead %d, other height %d, back turned %d, no direction %d)"
+             " model seen 0x%llx, first other-height 0x%llx dz %.1f",
+             S.witnesses, n, rad, t.inrange, t.dead, t.level, t.back, t.nodir, (unsigned long long)t.seen_model,
+             (unsigned long long)t.low_model, t.low_dz);
+    S.witnesses = n;
+    if (S.cyc_on && n > S.wit_max) S.wit_max = n;
+}
+
+/* --------------------------------------------------------------- history */
+static wchar_t g_hist[8][96];
+static int g_hist_n;
+
+static void hist_load(void) {
+    FILE *f = _wfopen(g_histpath, L"r");
+    char line[256];
+    char ring[8][256];
+    int n = 0;
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            size_t l = strlen(line);
+            while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
+            if (!l || line[0] == '#') continue;
+            memcpy(ring[n % 8], line, sizeof line);
+            n++;
+        }
+        fclose(f);
+    }
+    EnterCriticalSection(&g_cfg_cs);
+    g_hist_n = n < 8 ? n : 8;
+    for (int i = 0; i < g_hist_n; i++) {   /* newest first */
+        const char *s = ring[(n - 1 - i) % 8];
+        dx_wfmt(g_hist[i], 96, L"%hs", s);
+    }
+    LeaveCriticalSection(&g_cfg_cs);
+}
+
+static void hist_append(const char *tag, uint32_t secs, int pay) {
+    FILE *f = _wfopen(g_histpath, L"a");
+    if (!f) { dlog("history: can not open file"); return; }
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char clk[16];
+    if (S.clock_ok) snprintf(clk, sizeof clk, "%02d:%02d", S.hh, S.mm);
+    else snprintf(clk, sizeof clk, "?");
+    fprintf(f, "%04d-%02d-%02d %02d:%02d | %s | $%+d | sure %02u:%02u | tanik %d | yildiz %d | oyun saati %s | oda %.0f,%.0f\n",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, tag, pay, secs / 60, secs % 60, S.wit_max, S.cyc_stars, clk, g_cfg.room.x,
+            g_cfg.room.y);
+    fclose(f);
+    hist_load();
+}
+
+/* short message in the HUD hint line (game thread) */
+static void toast(int seconds, const wchar_t *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(S.toast, 95, fmt, ap);
+    va_end(ap);
+    S.toast[95] = 0;
+    S.toast_until = g_ticks + (uint64_t)seconds * 30;
+}
+
+/* a second message shown when the current one ends (level up after the pay line) */
+static void toast_next(int seconds, const wchar_t *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(S.toast2, 95, fmt, ap);
+    va_end(ap);
+    S.toast2[95] = 0;
+    S.toast2_s = seconds;
+}
+
+static void toast_pump(void) {
+    if (!S.toast2[0] || S.toast_until > g_ticks) return;
+    memcpy(S.toast, S.toast2, sizeof S.toast);
+    S.toast_until = g_ticks + (uint64_t)S.toast2_s * 30;
+    S.toast2[0] = 0;
+}
+
+static uint32_t rnd(void) {   /* xorshift32 */
+    static uint32_t x;
+    if (!x) { LARGE_INTEGER q; QueryPerformanceCounter(&q); x = (uint32_t)(q.QuadPart ^ GetTickCount64()) | 1u; }
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return x;
+}
+
+static int has_gear(int g) { return (g_cfg.gear >> g) & 1; }
+static int level_now(void) { return dx_level(g_cfg.slay); }
+
+/* ------------------------------------------------------------ cycle timer */
+static int cycle_limit(void) {
+    int l = dx_eff_limit(g_cfg.time_limit_min, S.cyc_stars, g_cfg.wanted_cut_min);
+    if (l <= 0) return l;
+    l += S.extra_min + (S.cyc_on ? dx_events[S.event].limit_delta : 0);
+    return l < 1 ? 1 : l;
+}
+
+static void cycle_start(void) {
+    if (S.cyc_on) {   /* second target of a double contract: the clock keeps running */
+        dlog("cycle: target %d of %d shredded, clock keeps running (%02u:%02u)", S.contracts_done + 1, S.contracts_need,
+             (unsigned)S.cyc_elapsed / 60, (unsigned)S.cyc_elapsed % 60);
+        return;
+    }
+    S.cyc_on = 1; S.cyc_late = 0; S.cyc_elapsed = 0; S.wit_max = S.witnesses;
+    S.cyc_stars = S.wanted_cur > 0 ? S.wanted_cur : 0;
+    S.cyc_score = S.wanted_score > 0 ? S.wanted_score : 0;
+    S.extra_min = 0;
+    S.contracts_done = 0;
+    S.contracts_need = (level_now() >= DX_LV_DOUBLE && g_cfg.double_contract) ? 2 : 1;
+    S.event = DX_EV_NONE;
+    if ((int)(rnd() % 100) < g_cfg.event_pct) S.event = 1 + (int)(rnd() % (DX_EV_COUNT - 1));
+    QueryPerformanceCounter(&S.cyc_qpc);
+    dlog("cycle started: level %d, limit %d min (%d with %d stars), witnesses now %d, targets %d, event %s", level_now(),
+         g_cfg.time_limit_min, cycle_limit(), S.cyc_stars, S.witnesses, S.contracts_need, dx_events[S.event].name);
+    if (S.event) toast(6, S(STR_T_EVENT), dx_event_text(S.event));
+    if (S.contracts_need > 1) toast_next(5, S(STR_T_DOUBLE));
+}
+
+/* lvl 7+: a patrol may pass the shred spot. Be 30 m away when it comes, or 2 stars */
+#define PATROL_RANGE 30.0f
+static void patrol_roll(void) {
+    if (level_now() < DX_LV_PATROL || !g_cfg.police_on || S.patrol_at) return;
+    if ((int)(rnd() % 100) >= g_cfg.patrol_pct) return;
+    int secs = has_gear(DX_G_PHONE) ? 35 : 20;
+    S.patrol_at = g_ticks + (uint64_t)secs * 30;
+    S.patrol_pos = S.ppos;
+    S.patrol_warned = 0;
+    dlog("PATROL coming in %d s (phone %d): be %.0f m away from (%.1f %.1f)", secs, has_gear(DX_G_PHONE), PATROL_RANGE, S.ppos.x,
+         S.ppos.y);
+    if (has_gear(DX_G_PHONE)) toast(6, S(STR_T_PATROL_PHONE), secs, PATROL_RANGE);
+    else toast(6, S(STR_T_PATROL), secs, PATROL_RANGE);
+}
+
+static int wanted_now(void);
+static int wanted_set(int lvl);
+
+static void patrol_update(void) {
+    if (!S.patrol_at) return;
+    float d = S.ppos_ok ? dx_dist(S.ppos, S.patrol_pos) : 0;
+    if (g_ticks + 150 >= S.patrol_at && !S.patrol_warned) {
+        S.patrol_warned = 1;
+        toast(4, d < PATROL_RANGE ? S(STR_T_PATROL_NEAR) : S(STR_T_PATROL_FAR), d);
+    }
+    if (g_ticks < S.patrol_at) return;
+    S.patrol_at = 0;
+    if (d < PATROL_RANGE) {
+        int cur = wanted_now();
+        int how = cur < 2 ? wanted_set(2) : 0;
+        if (how) S.police_check_at = g_ticks + 20;
+        dlog("PATROL saw you: %.1f m from the spot, wanted %d -> 2 (how %d)", d, cur, how);
+        toast(5, S(STR_T_PATROL_SAW));
+    } else {
+        dlog("patrol passed: you were %.1f m away", d);
+        toast(4, S(STR_T_PATROL_PASSED), d);
+    }
+}
+
+/* every 15 ticks with a fresh wanted reading: stars shorten the limit, escapes are counted */
+static void cycle_wanted(void) {
+    int w = S.wanted_cur;
+    if (w < 0) return;
+    if (S.cyc_on && w > S.cyc_stars) {
+        int before = cycle_limit();
+        S.cyc_stars = w;
+        dlog("cycle: %d stars -> limit %d min (was %d)", w, cycle_limit(), before);
+        if (cycle_limit() != before) toast(5, S(STR_T_POLICE_CUT), cycle_limit());
+    }
+    if (S.cyc_on && S.wanted_score > S.cyc_score) S.cyc_score = S.wanted_score;
+    if (S.wanted_prev > 0 && w == 0 && S.search_until && g_ticks < S.search_until && !S.search_used && !S.no_escape) {
+        S.search_used = 1;   /* level 5+: lost them too fast - the search goes on */
+        int how = wanted_set(1);
+        dlog("SEARCH: stars %d -> 0 only %d s after the kill - police keep searching, wanted 1 again (how %d)", S.wanted_prev,
+             (int)(DX_SEARCH_SECS - (S.search_until - g_ticks) / 30), how);
+        toast(5, S(STR_T_SEARCH));
+        S.wanted_prev = 0;
+        return;
+    }
+    if (S.wanted_prev > 0 && w == 0 && S.no_escape) {   /* bribed off: not an escape */
+        S.no_escape = 0;
+        S.wanted_prev = 0;
+        return;
+    }
+    if (S.wanted_prev > 0 && w == 0) {
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.stats.escapes++;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("ESCAPED: wanted %d -> 0 (escapes total %d)", S.wanted_prev, g_cfg.stats.escapes);
+        toast(6, S(STR_T_ESCAPED), g_cfg.stats.escapes);
+    }
+    S.wanted_prev = w;
+}
+
+/* counts real time only while the game ticks (a paused game does not eat the limit) */
+static void cycle_update(void) {
+    if (!S.cyc_on) return;
+    LARGE_INTEGER now, fq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&fq);
+    double dt = (double)(now.QuadPart - S.cyc_qpc.QuadPart) / (double)fq.QuadPart;
+    S.cyc_qpc = now;
+    if (dt > 0.25) dt = 0.25;
+    if (dt > 0) S.cyc_elapsed += dt;
+    if (!S.cyc_late && dx_time_left(S.cyc_elapsed, cycle_limit()) == 0) {
+        S.cyc_late = 1;
+        dlog("TIME UP: %d min passed, this kill will not count (bags in lake: %d/4)", cycle_limit(),
+             dx_bags_count(S.bags, DX_BAG_GOLDE));
+        toast(6, S(STR_T_TIME_UP));
+    }
+}
+
+static int wit_counted(void) { return has_gear(DX_G_SILENT) ? S.wit_max / 2 : S.wit_max; }
+
+static void cycle_finish(void) {
+    uint32_t secs = (uint32_t)S.cyc_elapsed;
+    int late = S.cyc_late;
+    int wit = wit_counted();
+    int clean = !late && wit == 0 && S.cyc_stars == 0;
+    int hot = !late && S.wanted_cur > 0;
+    const char *tag = dx_cycle_tag(late, clean, hot);
+    int lvl_old = level_now();
+    dx_pay_in in;
+    memset(&in, 0, sizeof in);
+    in.late = late; in.clean = clean; in.secs = (int)secs; in.witnesses = wit;
+    in.silent_bonus = clean && lvl_old >= DX_LV_SILENT;
+    in.streak = clean ? g_cfg.streak + 1 : 0;
+    in.insured = g_cfg.insured;
+    in.contracts = S.contracts_need;
+    in.event = S.event;
+    dx_pay p = dx_payout(&in);
+    int cash0 = g_cfg.cash, badge = 0;
+
+    EnterCriticalSection(&g_cfg_cs);
+    if (!late) g_cfg.slay += S.contracts_need > 1 ? S.contracts_need : 1;
+    dx_stats_add(&g_cfg.stats, secs, late);
+    if (clean) g_cfg.stats.clean++;
+    if (hot) g_cfg.stats.hot++;
+    g_cfg.streak = in.streak;
+    if (g_cfg.streak > g_cfg.best_streak) g_cfg.best_streak = g_cfg.streak;
+    if (late && g_cfg.insured) g_cfg.insured = 0;   /* used up */
+    g_cfg.cash += p.total;
+    if (g_cfg.cash < 0) g_cfg.cash = 0;
+    if (p.total > 0) g_cfg.earned += p.total;
+    if (p.total > g_cfg.best_pay) g_cfg.best_pay = p.total;
+    if (clean && dx_level(g_cfg.slay) >= DX_LV_MASTER && !g_cfg.master) { g_cfg.master = 1; g_cfg.cash += 2000; badge = 1; }
+    LeaveCriticalSection(&g_cfg_cs);
+    cfg_save();
+    S.last_pay = p.total;
+    int lvl_new = level_now();
+
+    if (late) dlog("cycle complete but LATE (%02u:%02u) -> no slay, total stays %d", secs / 60, secs % 60, g_cfg.slay);
+    else dlog("SLAY +%d (%s) -> total %d in %02u:%02u, witnesses max %d (counted %d), stars max %d, score max %d (best %u s, avg %u s)",
+              S.contracts_need, tag, g_cfg.slay, secs / 60, secs % 60, S.wit_max, wit, S.cyc_stars, S.cyc_score, g_cfg.stats.best_s,
+              dx_stats_avg(&g_cfg.stats));
+    dlog("PAY: base %d clean %d fast %d witness %d late %d x%d = %+d -> cash %d -> %d (streak %d, best streak %d, event %s%s)", p.base,
+         p.clean, p.fast, p.wit, p.late, p.mult, p.total, cash0, g_cfg.cash, g_cfg.streak, g_cfg.best_streak, dx_events[S.event].name,
+         in.insured && late ? ", insurance used" : "");
+    if (late) toast(8, in.insured ? S(STR_T_LATE_INS) : S(STR_T_LATE), DX_PAY_LATE);
+    else if (clean && p.mult > 1) toast(8, S(STR_T_CLEAN_MULT), p.total, p.mult, g_cfg.streak);
+    else if (clean) toast(8, S(STR_T_CLEAN), g_cfg.slay, p.total);
+    else if (hot) toast(8, S(STR_T_HOT), g_cfg.slay, p.total);
+    else toast(8, S(STR_T_SLAY), g_cfg.slay, p.total);
+    if (badge) {
+        dlog("ACHIEVEMENT: clean job master (level %d, clean job) -> +$2000", lvl_new);
+        toast_next(8, S(STR_T_MASTER));
+    }
+    for (int l = lvl_old + 1; l <= lvl_new; l++) {
+        const char *r = dx_level_rule(l);
+        dlog("LEVEL UP: %d -> %d (slay %d), opens: %s", l - 1, l, g_cfg.slay, r ? r : "nothing new");
+    }
+    if (lvl_new > lvl_old && !badge) {
+        if (dx_level_rule(lvl_new)) toast_next(8, S(STR_T_LEVEL_RULE), lvl_new, dx_level_rule_w(lvl_new));
+        else toast_next(8, S(STR_T_LEVEL), lvl_new);
+    }
+    hist_append(tag, secs, p.total);
+    S.cyc_on = 0;
+    S.event = 0;
+    S.patrol_at = 0;
+}
+
+static void bags_release_all(const char *why);
+
+/* menu: give up the current job (bags are let go where they are) */
+static void cycle_cancel(void) {
+    int busy = S.cyc_on || S.target || dx_bags_active(S.bags);
+    if (!busy) { toast(3, S(STR_T_NO_JOB_CANCEL)); return; }
+    if (g_ticks - S.cancel_arm > 90 || !S.cancel_arm) {   /* first press arms, second within 3 s cancels */
+        S.cancel_arm = g_ticks;
+        toast(3, S(STR_T_CANCEL_ARM));
+        return;
+    }
+    S.cancel_arm = 0;
+    uint32_t secs = (uint32_t)S.cyc_elapsed;
+    int was_cycle = S.cyc_on;
+    bags_release_all("cancel");
+    memset(S.bags, 0, sizeof S.bags);
+    memset(&S.chain, 0, sizeof S.chain);
+    S.corpse = 0;
+    if (S.target) clear_target("cancelled");
+    if (was_cycle) {
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.stats.cancelled++;
+        g_cfg.streak = 0;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        hist_append("IPTAL", secs, 0);
+    }
+    S.cyc_on = 0;
+    S.event = 0;
+    S.patrol_at = 0;
+    S.contracts_need = S.contracts_done = 0;
+    dlog("job CANCELLED (cycle was %s, %02u:%02u; cancelled total %d)", was_cycle ? "running" : "not started", secs / 60, secs % 60,
+         g_cfg.stats.cancelled);
+    toast(5, S(STR_T_CANCELLED));
+}
+
+/* ------------------------------------------------------------------ clock
+ * Not in the references, so found at run time. Every 4-byte (and byte) position of the
+ * image's writable sections is read in several layouts (dx_clock_decode); a value that
+ * advances 30 s..60 min of game time in 20 real seconds and then keeps the same pace
+ * for 3 more steps is a candidate. The PC's own clock is skipped. If several different
+ * times survive, the player picks the one matching the in-game clock from the menu. */
+static volatile LONG g_clock_rva, g_clock_order;   /* order = encoding (DX_CE_*) */
+enum { CLK_SEARCHING, CLK_FOUND, CLK_CHOOSE, CLK_NONE };
+static volatile LONG g_clock_state;
+#define CLK_PICK 6
+static struct { uint32_t rva; int enc; } g_clk_c[CLK_PICK];
+static volatile LONG g_clk_n;
+static volatile LONG g_clock_busy;
+
+static int clock_read_enc(uint32_t rva, int enc, int *gs) {
+    uint8_t b[8];
+    if (!g_base || !rva || enc < 0 || enc >= DX_CE_COUNT || !rd(g_base + rva, b, dx_ce_size(enc))) return 0;
+    *gs = dx_clock_decode(enc, b);
+    return *gs >= 0;
+}
+
+typedef struct { uint32_t rva, size; } wsec;
+
+static int writable_sections(wsec *out, int max) {
+    uint32_t lfanew;
+    uint16_t nsec, optsz;
+    if (!rd(g_base + 0x3c, &lfanew, 4) || !rd(g_base + lfanew + 6, &nsec, 2) || !rd(g_base + lfanew + 0x14, &optsz, 2)) return 0;
+    uint64_t sh = g_base + lfanew + 0x18 + optsz;
+    int n = 0;
+    for (int i = 0; i < nsec && n < max; i++) {
+        uint32_t vs, va, ch;
+        if (!rd(sh + i * 40 + 8, &vs, 4) || !rd(sh + i * 40 + 12, &va, 4) || !rd(sh + i * 40 + 36, &ch, 4)) continue;
+        if (!(ch & 0x80000000u) || (ch & 0x20000000u) || vs < 8 || vs > (256u << 20)) continue;  /* write, not exec */
+        out[n].rva = va; out[n].size = vs & ~7u; n++;
+    }
+    return n;
+}
+
+/* read the sections into one buffer, page by page (unreadable pages become 0xFF = invalid) */
+static void snap_sections(const wsec *s, int n, uint8_t *buf) {
+    size_t o = 0;
+    for (int i = 0; i < n; i++) {
+        for (uint32_t k = 0; k < s[i].size; k += 4096) {
+            uint32_t len = s[i].size - k < 4096 ? s[i].size - k : 4096;
+            if (!rd(g_base + s[i].rva + k, buf + o + k, len)) memset(buf + o + k, 0xFF, len);
+        }
+        o += s[i].size;
+    }
+}
+
+static uint32_t buf_to_rva(const wsec *s, int n, size_t off) {
+    for (int i = 0; i < n; i++) {
+        if (off < s[i].size) return s[i].rva + (uint32_t)off;
+        off -= s[i].size;
+    }
+    return 0;
+}
+
+static int is_pc_clock(int gs) {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    int h = gs / 3600, m = gs / 60 % 60;
+    if (h == t.wHour && abs(m - t.wMinute) <= 1) return 1;
+    if (h == t.wMinute && abs(m - t.wSecond) <= 15) return 1;   /* minutes:seconds */
+    return 0;
+}
+
+typedef struct { uint32_t rva; uint8_t enc, ok; int last; float rate; } clk_cand;
+static volatile LONG g_clock_hint = -1;   /* in-game time the player entered, game seconds */
+#define CLK_CAP (2u << 20)
+
+static int clk_rank(const clk_cand *c) { return c->enc * 1000 + (int)fabsf(c->rate - 30.0f); }
+
+/* near the entered time: from 15 game minutes before to 60 after (the clock keeps running while you type) */
+static int near_hint(int gs, int hint) {
+    int d = dx_gsec_delta(hint, gs);
+    return d <= 3600 || d >= 86400 - 900;
+}
+
+static void clock_scan(int hint) {
+    wsec s[16];
+    int ns = writable_sections(s, 16);
+    size_t total = 0;
+    for (int i = 0; i < ns; i++) total += s[i].size;
+    if (!ns || total > (384u << 20)) { dlog("clock scan: %d writable sections, %llu bytes - skipped", ns, (unsigned long long)total); return; }
+    uint8_t *a = malloc(total), *b = malloc(total);
+    clk_cand *c = malloc(sizeof(clk_cand) * CLK_CAP);
+    if (!a || !b || !c) { free(a); free(b); free(c); dlog("clock scan: out of memory"); InterlockedExchange(&g_clock_state, CLK_NONE); return; }
+    const double W = 20.0;
+    snap_sections(s, ns, a);
+    Sleep((DWORD)(W * 1000));
+    snap_sections(s, ns, b);
+    size_t cn = 0, over = 0;
+    int per[DX_CE_COUNT] = { 0 };
+    for (size_t off = 0; off + 8 <= total; off++) {
+        if (a[off] == b[off] && a[off + 1] == b[off + 1] && a[off + 2] == b[off + 2] && a[off + 3] == b[off + 3] &&
+            ((off & 3) || (a[off + 4] == b[off + 4] && a[off + 5] == b[off + 5] && a[off + 6] == b[off + 6] && a[off + 7] == b[off + 7])))
+            continue;
+        for (int e = 0; e < DX_CE_COUNT; e++) {
+            int byte_enc = e == DX_CE_HM8 || e == DX_CE_MH8;
+            if (!byte_enc && (off & 3)) continue;
+            int ga = dx_clock_decode(e, a + off), gb = dx_clock_decode(e, b + off);
+            if (ga < 0 || gb < 0 || is_pc_clock(gb)) continue;
+            if (hint >= 0 && !near_hint(gb, hint)) continue;
+            int d = dx_gsec_delta(ga, gb);
+            if (d < 30 || d > 3600) continue;
+            if (cn >= CLK_CAP) { over++; continue; }
+            per[e]++;
+            c[cn].rva = buf_to_rva(s, ns, off); c[cn].enc = (uint8_t)e; c[cn].ok = 1; c[cn].last = gb; c[cn].rate = (float)(d / W);
+            cn++;
+        }
+    }
+    free(a); free(b);
+    dlog("clock scan near %02d:%02d: %llu first-pass candidates (h:m32 %d, m:h32 %d, h:m8 %d, m:h8 %d, min %d, sec %d, ms %d, float %d)%s",
+         hint >= 0 ? hint / 3600 : -1, hint >= 0 ? hint / 60 % 60 : -1, (unsigned long long)cn, per[0], per[1], per[2], per[3], per[4],
+         per[5], per[6], per[7], over ? " LIST FULL" : "");
+    for (int step = 0; step < 3; step++) {
+        Sleep(10000);
+        size_t alive = 0;
+        for (size_t i = 0; i < cn; i++) {
+            if (!c[i].ok) continue;
+            int g;
+            if (!clock_read_enc(c[i].rva, c[i].enc, &g) || is_pc_clock(g) ||
+                !dx_clock_step_ok(c[i].last, g, 10.0, c[i].rate, dx_ce_gran(c[i].enc))) { c[i].ok = 0; continue; }
+            c[i].last = g;
+            alive++;
+        }
+        dlog("clock scan step %d: %llu still advancing like a clock", step + 1, (unsigned long long)alive);
+    }
+    /* best first: simplest layout, then pace nearest to 30 game s per real s; one entry per shown time */
+    int n = 0, shown = 0;
+    for (;;) {
+        size_t bi = (size_t)-1;
+        for (size_t i = 0; i < cn; i++)
+            if (c[i].ok && (bi == (size_t)-1 || clk_rank(&c[i]) < clk_rank(&c[bi]))) bi = i;
+        if (bi == (size_t)-1) break;
+        c[bi].ok = 0;
+        int dup = 0;
+        for (int k = 0; k < n; k++) {
+            int g;
+            if (clock_read_enc(g_clk_c[k].rva, g_clk_c[k].enc, &g) && g / 60 == c[bi].last / 60) dup = 1;
+        }
+        if (shown++ < 40)
+            dlog("clock candidate rva=0x%x enc=%d time %02d:%02d pace %.1f game s/s%s", c[bi].rva, c[bi].enc, c[bi].last / 3600,
+                 c[bi].last / 60 % 60, c[bi].rate, dup ? " (same time as an earlier one)" : "");
+        if (dup || n >= CLK_PICK) continue;
+        g_clk_c[n].rva = c[bi].rva; g_clk_c[n].enc = c[bi].enc; n++;
+    }
+    free(c);
+    InterlockedExchange(&g_clk_n, n);
+    if (!n) { InterlockedExchange(&g_clock_state, CLK_NONE); dlog("clock scan: nothing near that time kept the pace of a clock"); return; }
+    if (n == 1) {
+        InterlockedExchange(&g_clock_order, g_clk_c[0].enc);
+        InterlockedExchange(&g_clock_rva, (LONG)g_clk_c[0].rva);
+        InterlockedExchange(&g_clock_state, CLK_FOUND);
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.clock_rva = g_clk_c[0].rva; g_cfg.clock_order = g_clk_c[0].enc;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("clock FOUND (single candidate): rva=0x%x enc=%d - compare with the in-game clock", g_clk_c[0].rva, g_clk_c[0].enc);
+        return;
+    }
+    InterlockedExchange(&g_clock_state, CLK_CHOOSE);
+    dlog("clock: %d different times - pick the one matching the game in menu DURUM > OYUN SAATI", n);
+}
+
+/* force = 1: scan now around the entered time. Otherwise only the saved address is checked. */
+static DWORD WINAPI clock_thread(LPVOID force) {
+    if (InterlockedExchange(&g_clock_busy, 1)) return 0;
+    InterlockedExchange(&g_clock_state, CLK_SEARCHING);
+    InterlockedExchange(&g_clk_n, 0);
+    if (!force) {
+        int g0, g1;
+        if (g_cfg.clock_rva && clock_read_enc(g_cfg.clock_rva, g_cfg.clock_order, &g0)) {
+            Sleep(30000);
+            if (clock_read_enc(g_cfg.clock_rva, g_cfg.clock_order, &g1) && dx_gsec_delta(g0, g1) >= 30 && dx_gsec_delta(g0, g1) <= 7200) {
+                InterlockedExchange(&g_clock_order, g_cfg.clock_order);
+                InterlockedExchange(&g_clock_rva, (LONG)g_cfg.clock_rva);
+                InterlockedExchange(&g_clock_state, CLK_FOUND);
+                dlog("clock from ini ok: rva=0x%x enc=%d game time %02d:%02d", g_cfg.clock_rva, g_cfg.clock_order, g1 / 3600, g1 / 60 % 60);
+                InterlockedExchange(&g_clock_busy, 0);
+                return 0;
+            }
+            dlog("clock from ini (rva=0x%x) does not tick", g_cfg.clock_rva);
+        }
+        dlog("clock unknown: enter the in-game time in menu DURUM > OYUN SAATI and press 'Bu saatle ara'");
+        InterlockedExchange(&g_clock_state, CLK_NONE);
+        InterlockedExchange(&g_clock_busy, 0);
+        return 0;
+    }
+    InterlockedExchange(&g_clock_rva, 0);
+    dlog("clock scan started (about 50 s, keep playing - do not pause)");
+    clock_scan((int)g_clock_hint);
+    InterlockedExchange(&g_clock_busy, 0);
+    return 0;
+}
+
+static void clock_pick(int i) {
+    if (i < 0 || i >= g_clk_n) return;
+    InterlockedExchange(&g_clock_order, g_clk_c[i].enc);
+    InterlockedExchange(&g_clock_rva, (LONG)g_clk_c[i].rva);
+    InterlockedExchange(&g_clock_state, CLK_FOUND);
+    EnterCriticalSection(&g_cfg_cs);
+    g_cfg.clock_rva = g_clk_c[i].rva; g_cfg.clock_order = g_clk_c[i].enc;
+    LeaveCriticalSection(&g_cfg_cs);
+    cfg_save();
+    dlog("clock picked by player: candidate %d rva=0x%x enc=%d", i + 1, g_clk_c[i].rva, g_clk_c[i].enc);
+}
+
+static int clock_native(int *h, int *m);
+
+static void update_clock(void) {
+    int h, m;
+    if (clock_native(&h, &m)) {
+        if (!S.clock_native) {
+            int g = -1;
+            if (g_clock_rva) clock_read_enc((uint32_t)g_clock_rva, g_clock_order, &g);
+            dlog("clock: read through GET_CLOCK_HOURS/MINUTES natives: %02d:%02d (memory clock rva 0x%llx says %02d:%02d)", h, m,
+                 (unsigned long long)g_clock_rva, g >= 0 ? g / 3600 : -1, g >= 0 ? g / 60 % 60 : -1);
+        }
+        S.clock_native = 1; S.clock_ok = 1; S.hh = h; S.mm = m; S.clock_bad = 0;
+        return;
+    }
+    if (S.clock_native) { S.clock_native = 0; dlog("clock: natives stopped answering, back to the memory clock"); }
+    uint32_t rva = (uint32_t)g_clock_rva;
+    for (int i = 0; i < g_clk_n && i < CLK_PICK; i++) {
+        int g;
+        S.cand_gs[i] = clock_read_enc(g_clk_c[i].rva, g_clk_c[i].enc, &g) ? g : -1;
+    }
+    if (!rva) { S.clock_ok = 0; return; }
+    int g;
+    if (clock_read_enc(rva, g_clock_order, &g)) { S.clock_ok = 1; S.hh = g / 3600; S.mm = g / 60 % 60; S.clock_bad = 0; }
+    else if (++S.clock_bad > 10) S.clock_ok = 0;
+}
+
+/* --------------------------------------------------------- native calls by hash
+ * Table: dexter_natives.h, generated from natives.json for build 1.0.2.1 (hash, stub rva,
+ * argument cells, return cells). Used only when the image's TimeDateStamp is that build's,
+ * and each stub is checked on the live bytes (dx_stub_verify: stub head + its own hash)
+ * before it can be called. Stub contract, read from GET_PLAYER_WANTED_LEVEL /
+ * VI_RAISE_PLAYER_WANTED_LEVEL / PLAYER_PED_ID in this build:
+ *   ctx+0x00  uint64_t *args   a Ped takes two cells (16-byte scrGuid lo, hi); int/BOOL one cell
+ *   ctx+0x08  uint64_t *ret    int/BOOL: one cell; Ped: two cells
+ *   ctx+0x10  int32            must be >= 0 (negative = error path that overwrites args[0])
+ * The stub takes the game's script lock itself. Call on the game thread only (from tick). */
+#include "dexter_natives.h"
+#define BUILD_TIMESTAMP            0x6AF783D4u   /* 1.0.2.1 */
+#define NH_PLAYER_PED_ID           0x6471F11FF69D8A77ull
+#define NH_SET_PLAYER_WANTED_LEVEL 0x88C97E5E37D82C5Full   /* json name VI_RAISE_PLAYER_WANTED_LEVEL */
+#define NH_GET_PLAYER_WANTED_LEVEL 0xF6740262543ACD06ull
+#define NH_SET_MAX_WANTED_LEVEL    0x11DC91E6D75B42D3ull
+#define NH_GET_MAX_WANTED_LEVEL    0x1D4867B52FB3052Eull
+#define NH_GET_WANTED_SCORE        0xB7E09B7422A029FEull
+#define NH_ARE_WITNESSES_ACTIVE    0xD7790B74961E7E88ull
+
+typedef struct { uint64_t *args; uint64_t *ret; int32_t argc, pad; } nat_ctx;
+typedef void (*fn_stub_t)(nat_ctx *);
+
+static uint8_t g_nat_ok[DX_NATIVE_COUNT];   /* 0 unchecked, 1 verified, 2 refused */
+static int g_nat_n;                         /* verified count */
+static volatile LONG g_nat_ready;
+
+static int nat_verify(int i) {
+    if (g_nat_ok[i]) return g_nat_ok[i] == 1;
+    const dx_nat *e = &k_natives[i];
+    uint8_t b[0x400];
+    size_t n = sizeof b;
+    while (n >= 0x40 && !rd(g_base + e->rva, b, n)) n /= 2;   /* stubs near the end of .text */
+    g_nat_ok[i] = (n >= 0x40 && dx_stub_verify(b, n, e->hash)) ? 1 : 2;
+    return g_nat_ok[i] == 1;
+}
+
+/* init thread: build check, then every stub verified once */
+static void nat_build(void) {
+    uint32_t lfanew, ts;
+    if (!rd(g_base + 0x3c, &lfanew, 4) || !rd(g_base + lfanew + 8, &ts, 4)) { dlog("native table: PE header not readable"); return; }
+    if (ts != BUILD_TIMESTAMP) {
+        dlog("native table: image TimeDateStamp 0x%08X, table is for 0x%08X (1.0.2.1) - native calls disabled", ts, BUILD_TIMESTAMP);
+        return;
+    }
+    int bad = 0;
+    for (int i = 0; i < DX_NATIVE_COUNT; i++) if (!nat_verify(i)) bad++;
+    g_nat_n = DX_NATIVE_COUNT - bad;
+    dlog("native table: %d of %d stubs verified in the image (%d refused, never called)", g_nat_n, DX_NATIVE_COUNT, bad);
+    const uint64_t need[] = { NH_PLAYER_PED_ID, NH_SET_PLAYER_WANTED_LEVEL, NH_GET_PLAYER_WANTED_LEVEL };
+    for (int k = 0; k < 3; k++) {
+        const dx_nat *e = dx_nat_find(k_natives, DX_NATIVE_COUNT, need[k]);
+        if (!e || g_nat_ok[e - k_natives] != 1) { dlog("native table: required 0x%016llX not verified - police uses the fallback", (unsigned long long)need[k]); return; }
+    }
+    InterlockedExchange(&g_nat_ready, 1);
+}
+
+/* 1 = called, ret filled. argc = cells; must equal the table's or the call is refused */
+static int nat_call(uint64_t hash, const uint64_t *args, int argc, uint64_t ret[4]) {
+    static uint64_t warned[16]; static int nwarned;
+    memset(ret, 0, 4 * sizeof(uint64_t));
+    if (!g_nat_ready || !natives() || argc < 0 || argc > 16) return 0;
+    const dx_nat *e = dx_nat_find(k_natives, DX_NATIVE_COUNT, hash);
+    const char *why = !e ? "not in the table" : g_nat_ok[e - k_natives] != 1 ? "stub not verified" :
+                      e->argc != argc ? "wrong argument cell count" : e->retc > 4 ? "return too big" : NULL;
+    if (why) {
+        int seen = 0;
+        for (int k = 0; k < nwarned; k++) if (warned[k] == hash) seen = 1;
+        if (!seen) {
+            if (nwarned < 16) warned[nwarned++] = hash;
+            dlog("native 0x%016llX refused: %s (given %d cells, table %d)", (unsigned long long)hash, why, argc, e ? e->argc : -1);
+        }
+        return 0;
+    }
+    uint64_t a[16] = { 0 };
+    if (argc) memcpy(a, args, argc * sizeof(uint64_t));
+    nat_ctx c = { a, ret, argc, 0 };
+    GAMEFN(fn_stub_t, e->rva)(&c);
+    return 1;
+}
+
+#define NH_GET_CLOCK_HOURS   0x3D4E6E6637D30DF7ull
+#define NH_GET_CLOCK_MINUTES 0x47DC2440B1E9DDCEull
+static int clock_native(int *h, int *m) {
+    uint64_t r[4];
+    if (!nat_call(NH_GET_CLOCK_HOURS, NULL, 0, r)) return 0;
+    int hh = (int32_t)r[0];
+    if (!nat_call(NH_GET_CLOCK_MINUTES, NULL, 0, r)) return 0;
+    int mm = (int32_t)r[0];
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return 0;
+    *h = hh; *m = mm;
+    return 1;
+}
+
+/* the player as a script Ped (16-byte guid) */
+static int nat_player(uint64_t g[2]) {
+    uint64_t r[4];
+    if (!nat_call(NH_PLAYER_PED_ID, NULL, 0, r) || !r[0]) return 0;
+    g[0] = r[0]; g[1] = r[1];
+    return 1;
+}
+
+/* int native taking only the player Ped; fallback when not callable */
+static int nat_player_int(uint64_t hash, int fallback) {
+    uint64_t g[2], r[4];
+    if (!nat_player(g) || !nat_call(hash, g, 2, r)) return fallback;
+    return (int32_t)r[0];
+}
+
+/* --------------------------------------------------------- entities as script guids
+ * 0x002A6520 (ptr, guid* out, mode) is what PLAYER_PED_ID and GET_PLAYERS_LAST_VEHICLE use to
+ * turn an entity pointer into the 16-byte script guid (both call it with mode 2). */
+#define FN_ENT_GUID 0x002A6520u
+typedef void (*fn_ent_guid_t)(uint64_t ent, uint64_t *out, int32_t mode);
+static const uint8_t k_sig_guid[16] = { 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x57, 0xC0, 0x48, 0x89, 0xD6 };
+static int g_guid_ok = -1;
+
+static int ent_guid(uint64_t e, uint64_t g[2]) {
+    g[0] = g[1] = 0;
+    if (g_guid_ok < 0) {
+        uint8_t b[16];
+        g_guid_ok = natives() && rd(g_base + FN_ENT_GUID, b, 16) && !memcmp(b, k_sig_guid, 16);
+        dlog("entity guid function: %s", g_guid_ok ? "signature matches" : "signature mismatch - attaching disabled");
+    }
+    if (!e || !g_guid_ok) return 0;
+    GAMEFN(fn_ent_guid_t, FN_ENT_GUID)(e, g, 2);
+    return g[0] || g[1];
+}
+
+#define NH_ATTACH_ENTITY_TO_ENTITY      0x54F86920946442C7ull   /* 14 cells */
+#define NH_DETACH_ENTITY                0x4071352C9B321629ull   /* 4 */
+#define NH_IS_ENTITY_ATTACHED           0x40A63F48119529C5ull   /* 2 -> BOOL */
+#define NH_SET_ENTITY_AS_MISSION_ENTITY 0xF7D1A79123E63D77ull   /* 4 */
+#define NH_GET_PED_BONE_INDEX           0x41A551CEC0BD72F7ull   /* 3 -> int */
+#define NH_ADD_TO_CLOCK_TIME            0x88FE2CC95483DAE3ull   /* 3 */
+#define NH_CLEAR_PLAYER_WANTED_LEVEL    0x6D738559B1B46693ull   /* 2 */
+#define NH_GET_ENTITY_HEALTH            0x158C3F087DC97878ull   /* 2 -> int */
+#define NH_SET_ENTITY_HEALTH            0x742054EA53D89812ull   /* 7: entity, hp, killer entity, bool, bool */
+
+static int ent_attached(uint64_t e) {
+    uint64_t g[2], r[4];
+    return ent_guid(e, g) && nat_call(NH_IS_ENTITY_ATTACHED, g, 2, r) && (int32_t)r[0] != 0;
+}
+
+/* ATTACH_ENTITY_TO_ENTITY cells, read from its stub (0x3C05B90):
+ *  0-1 entity  2-3 to  4 bone  5-6 offset xyz  7-8 rotation xyz  9 p9  10 soft pinning
+ *  11 collision  12 isPed  13 vertex/rotation order */
+static int attach_ent(uint64_t obj, uint64_t to, int bone, dx_vec3 off, int to_is_ped) {
+    uint64_t go[2], gt[2], r[4], a[14];
+    if (!ent_guid(obj, go) || !ent_guid(to, gt)) return 0;
+    uint64_t m[4] = { go[0], go[1], 1, 1 };
+    nat_call(NH_SET_ENTITY_AS_MISSION_ENTITY, m, 4, r);   /* keep the game from cleaning it up */
+    memset(a, 0, sizeof a);
+    a[0] = go[0]; a[1] = go[1]; a[2] = gt[0]; a[3] = gt[1];
+    a[4] = (uint64_t)(uint32_t)bone;
+    float v[4] = { off.x, off.y, off.z, 0 }, rot[4] = { 0, 0, 0, 0 };
+    memcpy(&a[5], v, 16);
+    memcpy(&a[7], rot, 16);
+    a[12] = to_is_ped ? 1 : 0;
+    a[13] = 2;
+    return nat_call(NH_ATTACH_ENTITY_TO_ENTITY, a, 14, r);
+}
+
+static int detach_ent(uint64_t obj) {
+    uint64_t g[2], r[4];
+    if (!ent_guid(obj, g)) return 0;
+    uint64_t a[4] = { g[0], g[1], 1, 1 };   /* dynamic, collision: it falls and lands */
+    return nat_call(NH_DETACH_ENTITY, a, 4, r);
+}
+
+static int carry_bone_index(void) {
+    static int cached = -2, for_bone = -1;
+    if (g_cfg.carry_bone <= 0) return 0;
+    if (cached != -2 && for_bone == g_cfg.carry_bone) return cached;
+    uint64_t g[2], r[4];
+    if (!nat_player(g)) return 0;
+    uint64_t a[3] = { g[0], g[1], (uint64_t)(uint32_t)g_cfg.carry_bone };
+    cached = nat_call(NH_GET_PED_BONE_INDEX, a, 3, r) ? (int32_t)r[0] : -1;
+    for_bone = g_cfg.carry_bone;
+    dlog("carry: bone id %d -> bone index %d%s", g_cfg.carry_bone, cached, cached < 0 ? " (not found, using the ped root)" : "");
+    if (cached < 0) cached = 0;
+    return cached;
+}
+
+static const char *k_att_name[4] = { "none", "hand", "trunk", "boat" };
+
+/* attach bag i to hand (1), the chain car (2) or the boat (3); 1 = done */
+static int bag_attach(int i, int where) {
+    dx_bag *b = &S.bags[i];
+    if (!g_cfg.carry_attach || !g_nat_ready || !bag_alive(b)) return 0;
+    uint64_t to = 0;
+    int bone = 0, slot = 0;
+    dx_vec3 off = dx_v3(0, 0, 0);
+    for (int k = 0; k < DX_BAGS; k++) if (k != i && S.att[k] == where) slot++;
+    if (where == 1) { to = S.player; bone = carry_bone_index(); off = g_cfg.carry_off; if (slot) off.x = -off.x; }   /* second bag: other hand */
+    else if (where == 2) {
+        to = S.chain.car;
+        dx_vec3 vp, vf;
+        float back = -1.8f;   /* trunk spot: most of the way from the car origin to where the player stands */
+        if (dx_ent_pos(rd, to, &vp) && ent_fwd(to, &vf)) {
+            dx_vec3 d = dx_v3(S.ppos.x - vp.x, S.ppos.y - vp.y, 0);
+            back = (d.x * vf.x + d.y * vf.y) * 0.7f;
+            if (back > -0.8f) back = -0.8f;
+            if (back < -3.5f) back = -3.5f;
+        }
+        off = dx_v3(-0.3f + 0.2f * (float)slot, back, g_cfg.trunk_z);
+    } else if (where == 3) {
+        to = S.chain.boat;
+        off = dx_v3(-0.3f + 0.2f * (float)slot, -0.6f + 0.3f * (float)slot, g_cfg.boat_z);
+    }
+    if (!to) return 0;
+    if (S.att[i]) detach_ent(b->ent);
+    int ok = attach_ent(b->ent, to, bone, off, where == 1);
+    int at = ok && ent_attached(b->ent);
+    dlog("bag %d attach -> %s: obj=0x%llx to=0x%llx bone=%d off=(%.2f %.2f %.2f) call=%d attached=%d", i + 1, k_att_name[where],
+         (unsigned long long)b->ent, (unsigned long long)to, bone, off.x, off.y, off.z, ok, at);
+    if (!ok) return 0;
+    S.att[i] = where;
+    S.att_check_at = g_ticks + 10;   /* attaching may land a frame later: checked again */
+    return 1;
+}
+
+/* let bag i go where it is: it falls with physics */
+static void bag_release(int i, const char *why) {
+    dx_bag *b = &S.bags[i];
+    if (!S.att[i]) return;
+    int ok = bag_alive(b) && detach_ent(b->ent);
+    dlog("bag %d detached from %s (%s) ok=%d", i + 1, k_att_name[S.att[i]], why, ok);
+    S.att[i] = 0;
+}
+
+static void bags_release_all(const char *why) {
+    for (int i = 0; i < DX_BAGS; i++) bag_release(i, why);
+}
+
+/* an attached bag could not be moved on: hide it, carry it logically from here */
+static void bag_to_logical(int i, const char *where) {
+    bag_release(i, where);
+    if (S.bags[i].ent) hide_bag(i, where);
+    S.bags[i].ent = 0;
+}
+
+/* attachments that did not take: fall back to the hide/spawn way for that bag */
+static void bags_check_attach(void) {
+    if (!S.att_check_at || g_ticks < S.att_check_at) return;
+    S.att_check_at = 0;
+    for (int i = 0; i < DX_BAGS; i++) {
+        if (!S.att[i]) continue;
+        if (bag_alive(&S.bags[i]) && ent_attached(S.bags[i].ent)) continue;
+        dlog("bag %d: not attached after all (to %s) - hiding it, logical carry", i + 1, k_att_name[S.att[i]]);
+        S.att[i] = 0;
+        hide_bag(i, "attach failed");
+        S.bags[i].ent = 0;
+    }
+}
+
+static int night_now(void);
+
+/* menu: jump the game clock to night_start (ADD_TO_CLOCK_TIME) */
+static void skip_to_night(void) {
+    if (!S.clock_native) { toast(4, S(STR_T_NO_CLOCK)); return; }
+    if (night_now()) { toast(3, S(STR_T_ALREADY_NIGHT)); return; }
+    int d = dx_min_to_hour(S.hh, S.mm, g_cfg.night_start);
+    uint64_t a[3] = { (uint64_t)(uint32_t)(d / 60), (uint64_t)(uint32_t)(d % 60), 0 }, r[4];
+    int ok = nat_call(NH_ADD_TO_CLOCK_TIME, a, 3, r);
+    dlog("clock: skip to night %02d:%02d -> +%d h %d min, ADD_TO_CLOCK_TIME ok=%d", S.hh, S.mm, d / 60, d % 60, ok);
+    if (ok) toast(4, S(STR_T_NIGHT_NOW), g_cfg.night_start);
+}
+
+/* --------------------------------------------------------- wanted level
+ * Main path: SET/GET_PLAYER_WANTED_LEVEL natives by hash (the user's VISE doc: they take the
+ * player Ped, SET applies at once). Fallback when the native table is not built: the impl
+ * functions behind those stubs, called with the ped pointer:
+ *   0x03E952C0 SET impl (CPed*, int) -> core 0x02367480;  0x0053C100 GET impl (CPed*) -> +0x5F2C */
+#define FN_SET_WANTED 0x03E952C0u
+#define FN_GET_WANTED 0x0053C100u
+typedef void    (*fn_set_wanted_t)(uint64_t ped, int32_t level);
+typedef int32_t (*fn_get_wanted_t)(uint64_t ped);
+static const uint8_t k_sig_set[10] = { 0x48, 0x83, 0xEC, 0x28, 0x41, 0xB0, 0x01, 0x41, 0xB1, 0x01 };
+static const uint8_t k_sig_get[10] = { 0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0xE8, 0x45, 0x00, 0x00 };
+static int g_wanted_ok = -1;   /* -1 not checked, 0 refused, 1 usable */
+
+static int wanted_fns_ok(void) {
+    if (g_wanted_ok >= 0) return g_wanted_ok;
+    uint8_t a[10], b[10];
+    g_wanted_ok = natives() && code_ok(FN_SET_WANTED) && code_ok(FN_GET_WANTED) && rd(g_base + FN_SET_WANTED, a, 10) &&
+                  rd(g_base + FN_GET_WANTED, b, 10) && !memcmp(a, k_sig_set, 10) && !memcmp(b, k_sig_get, 10);
+    dlog("wanted impl functions: %s", g_wanted_ok ? "signatures match, usable" : "signature mismatch");
+    return g_wanted_ok;
+}
+
+static int wanted_now(void) {
+    if (!S.player || !natives()) return -1;
+    if (g_nat_ready) return nat_player_int(NH_GET_PLAYER_WANTED_LEVEL, -1);
+    if (!wanted_fns_ok()) return -1;
+    return GAMEFN(fn_get_wanted_t, FN_GET_WANTED)(S.player);
+}
+
+/* 1 = set through the native, 2 = through the impl, 0 = not possible */
+static int wanted_set(int lvl) {
+    uint64_t g[2], r[4];
+    if (g_nat_ready && nat_player(g)) {
+        uint64_t a[3] = { g[0], g[1], (uint64_t)(uint32_t)lvl };
+        int mx = nat_call(NH_GET_MAX_WANTED_LEVEL, NULL, 0, r) ? (int32_t)r[0] : -1;
+        if (mx >= 0 && mx < lvl) {
+            uint64_t m = (uint64_t)lvl;
+            nat_call(NH_SET_MAX_WANTED_LEVEL, &m, 1, r);
+            dlog("police: max wanted level was %d, raised to %d", mx, lvl);
+        }
+        if (nat_call(NH_SET_PLAYER_WANTED_LEVEL, a, 3, r)) return 1;
+    }
+    if (S.player && wanted_fns_ok()) { GAMEFN(fn_set_wanted_t, FN_SET_WANTED)(S.player, lvl); return 2; }
+    return 0;
+}
+
+/* game's own "witnesses are reporting" flag: 1, 0, or -1 unknown */
+static int game_witnesses(void) {
+    if (!g_nat_ready || !S.player) return -1;
+    return nat_player_int(NH_ARE_WITNESSES_ACTIVE, -1) ? 1 : 0;
+}
+
+/* a kill was seen: witnesses call the police (game thread only) */
+static void police_react(const char *why) {
+    if (!g_cfg.police_on || !S.player) return;
+    int lv = level_now();
+    int gw = game_witnesses();
+    int w = S.witnesses;
+    if (w <= 0 && gw == 1) w = 1;   /* nobody in range, but the game says a witness is reporting */
+    if (w > 0 && has_gear(DX_G_SILENT)) {
+        dlog("police (%s): silencer halves witnesses %d -> %d", why, w, w / 2);
+        w /= 2;
+    }
+    if (w <= 0) { dlog("police (%s): no witnesses (near %d, game %d)", why, S.witnesses, gw); return; }
+    int lvl = dx_police_stars(lv, w, g_cfg.wanted_max);
+    int cur = wanted_now();
+    if (cur >= lvl) { dlog("police (%s): level %d, %d witnesses -> %d stars, already %d", why, lv, w, lvl, cur); return; }
+    int how = wanted_set(lvl);
+    dlog("police (%s): level %d, near %d, game witnesses %d -> wanted %d via %s, was %d", why, lv, S.witnesses, gw, lvl,
+         how == 1 ? "native SET_PLAYER_WANTED_LEVEL" : how == 2 ? "impl 0x3E952C0" : "NOTHING (not callable)", cur);
+    if (!how) return;
+    S.police_check_at = g_ticks + 20;   /* the level reads 0 in the same frame; the doc says wait 0.6 s */
+    if (lv < DX_LV_POLICE2) {           /* level 1-2: a chance to run */
+        S.flee_until = g_ticks + DX_FLEE_SECS * 30;
+        S.flee_pos = S.ppos;
+        dlog("police: flee window - %.0f m away within %d s clears the star", DX_FLEE_RANGE, DX_FLEE_SECS);
+        toast(5, S(STR_T_SEEN), DX_FLEE_SECS, DX_FLEE_RANGE);
+    } else if (lv >= DX_LV_POLICE3) {   /* level 5+: losing them early does not end the search */
+        S.search_until = g_ticks + DX_SEARCH_SECS * 30;
+        S.search_used = 0;
+    }
+}
+
+/* level 1-2 flee window */
+static int wanted_clear_start(int kind);
+static void flee_update(void) {
+    if (!S.flee_until) return;
+    float d = S.ppos_ok ? dx_dist(S.ppos, S.flee_pos) : 0;
+    if (d >= DX_FLEE_RANGE) {
+        S.flee_until = 0;
+        dlog("FLED: %.1f m from the kill in time - clearing the star", d);
+        if (wanted_clear_start(2)) toast(4, S(STR_T_FLEE_CLEARING));
+    } else if (g_ticks >= S.flee_until) {
+        S.flee_until = 0;
+        dlog("flee window over: only %.1f m away - the star stays", d);
+        toast(4, S(STR_T_FLEE_FAIL));
+    }
+}
+
+static int night_now(void) { return S.clock_ok && dx_is_night(S.hh, g_cfg.night_start, g_cfg.night_end); }
+
+/* Bags are never moved frame by frame: a raw position write leaves the object half-moved
+   (it vanished from view), and the game's teleport crashes on objects.
+   Pick up = the object on the ground is hidden once. Drop / throw = a fresh bag is spawned
+   there by the game (spawned objects render and fall correctly). */
+static int respawn_bag(int i, dx_vec3 p, const char *why) {
+    if (!natives() || !ensure_bag_model()) { dlog("bag %d %s: spawn not possible (natives/model)", i + 1, why); return 0; }
+    int ok = spawn_object(g_cfg.bag_hash, S.bag_model_id, p);
+    dlog("bag %d %s: new bag spawned at (%.1f %.1f %.1f) ok=%d", i + 1, why, p.x, p.y, p.z, ok);
+    return ok;
+}
+
+static void update_bags(void) {
+    if (!dx_bags_active(S.bags)) return;
+    if (dx_bags_count(S.bags, DX_BAG_GOLDE) == DX_BAGS) {
+        bags_release_all("cycle done");
+        if (S.cyc_on && S.contracts_done + 1 < S.contracts_need) {
+            S.contracts_done++;
+            dlog("double contract: target %d of %d done, bring the next one", S.contracts_done, S.contracts_need);
+            toast(6, S(STR_T_TARGET_DONE), S.contracts_done, S.contracts_need);
+        } else cycle_finish();
+        memset(S.bags, 0, sizeof S.bags);
+        memset(&S.chain, 0, sizeof S.chain);
+        S.corpse = 0;
+    }
+}
+
+static void do_shred(void);
+
+/* trunk / boat moves after dx_apply: carry the visible object along */
+static void bag_move(dx_decision d) {
+    switch (d.what) {
+    case DX_DO_FROM_TRUNK:
+        if (S.att[d.bag] == 2 && !bag_attach(d.bag, 1)) bag_to_logical(d.bag, "hand");
+        dlog("bag %d taken out of the trunk (%d left in trunk)", d.bag + 1, dx_bags_count(S.bags, DX_BAG_ARACTA));
+        break;
+    case DX_DO_TO_TRUNK:
+        if (S.att[d.bag] == 1 && !bag_attach(d.bag, 2)) bag_to_logical(d.bag, "trunk");
+        dlog("bag %d -> TRUNK (%d/4 in trunk)", d.bag + 1, dx_bags_count(S.bags, DX_BAG_ARACTA));
+        break;
+    case DX_DO_TO_BOAT:
+        if (S.att[d.bag] == 1 && !bag_attach(d.bag, 3)) bag_to_logical(d.bag, "boat");
+        dlog("bag %d -> BOAT (%d/4 in boat)", d.bag + 1, dx_bags_count(S.bags, DX_BAG_TEKNEDE));
+        break;
+    default: break;
+    }
+}
+
+static void act_main(void) {
+    dx_ictx c = build_ictx();
+    dx_decision d = dx_interact(&c, S.bags, &S.chain);
+    dlog("action: carry=%d ground=%d behind=0x%llx(class %d) near=0x%llx(class %d) car=0x%llx boat=0x%llx travel=%.1f bags=[%d %d %d %d] -> do=%d bag=%d why=%d",
+         c.carrying + 1, c.ground_bag + 1, (unsigned long long)c.veh_behind, veh_class(c.veh_behind), (unsigned long long)c.veh_near,
+         veh_class(c.veh_near), (unsigned long long)S.chain.car, (unsigned long long)S.chain.boat, c.boat_travel, S.bags[0].state,
+         S.bags[1].state, S.bags[2].state, S.bags[3].state, d.what, d.bag + 1, d.why);
+    if (d.what == DX_DO_SHRED) { do_shred(); return; }
+    if (d.what == DX_DO_NONE) return;
+    dx_vec3 vpos = dx_v3(0, 0, 0);
+    if (d.veh) dx_ent_pos(rd, d.veh, &vpos);
+    dx_apply(S.bags, &S.chain, d, vpos, vpos.z, g_ticks);
+    dx_bag *b = &S.bags[d.bag];
+    switch (d.what) {
+    case DX_DO_PICKUP:
+        if (bag_attach(d.bag, 1)) break;   /* in hand, visible */
+        hide_bag(d.bag, "HAND");
+        b->ent = 0;   /* the hidden object is left behind; a new one is spawned on drop */
+        break;
+    case DX_DO_FROM_TRUNK: case DX_DO_TO_TRUNK: case DX_DO_TO_BOAT: {
+        bag_move(d);
+        int j = dx_second_bag(S.bags, d.what, d.bag, c.carry_cap);   /* speed gloves: both hands */
+        if (j >= 0) {
+            dx_decision d2 = d;
+            d2.bag = j;
+            dx_apply(S.bags, &S.chain, d2, vpos, vpos.z, g_ticks);
+            bag_move(d2);
+            dlog("speed gloves: bag %d moved with bag %d", j + 1, d.bag + 1);
+        }
+        break;
+    }
+    case DX_DO_DROP: {
+        if (S.att[d.bag] == 1 && bag_alive(b)) {   /* let go: it falls where the hand is */
+            bag_release(d.bag, "dropped");
+            bag_pos_now(b);
+            break;
+        }
+        dx_vec3 f;
+        if (!ent_fwd(S.player, &f)) f = dx_v3(0, 1, 0);
+        dx_vec3 p = dx_hand_pos(S.ppos, f, 0.8f, -0.4f);   /* in front of the feet; it settles on the ground */
+        b->pos = p;
+        b->ent = 0;
+        if (respawn_bag(d.bag, p, "dropped")) { S.track_until = g_ticks + 300; S.scan_cursor = 0; }
+        break;
+    }
+    case DX_DO_THROW: {
+        if (S.att[d.bag]) { bag_release(d.bag, "thrown"); hide_bag(d.bag, "thrown (old object)"); b->ent = 0; }
+        dx_vec3 f;
+        if (!ent_fwd(d.veh, &f)) f = dx_v3(0, 1, 0);
+        dx_vec3 fn = dx_norm(dx_v3(f.x, f.y, 0));
+        dx_vec3 side = dx_v3(fn.y, -fn.x, 0);
+        dx_vec3 drop = dx_v3(vpos.x + side.x * 3.0f, vpos.y + side.y * 3.0f, vpos.z + 1.0f);
+        b->pos = drop;
+        respawn_bag(d.bag, drop, "thrown");
+        dlog("bag %d IN LAKE: boat_z=%.2f travel=%.1f (%d/4)", d.bag + 1, vpos.z, c.boat_travel, dx_bags_count(S.bags, DX_BAG_GOLDE));
+        break;
+    }
+    default: break;
+    }
+}
+
+static void make_hint(void) {
+    wchar_t kn[16];
+    dx_key_name(g_cfg.keys[DX_K_ACTION], kn, 16);
+    if (dx_bags_active(S.bags) || (S.target && S.dead)) {
+        dx_ictx c = build_ictx();
+        dx_decision d = dx_interact(&c, S.bags, &S.chain);
+        int car = dx_bags_count(S.bags, DX_BAG_ARACTA), boat = dx_bags_count(S.bags, DX_BAG_TEKNEDE);
+        int lake = dx_bags_count(S.bags, DX_BAG_GOLDE);
+        switch (d.what) {
+        case DX_DO_SHRED:
+            if (S.bag_list_done && !S.bag_model_ok) dx_wfmt(S.hint, 96, S(STR_HN_NO_MODEL));
+            else dx_wfmt(S.hint, 96, L"%ls: SHRED", kn);
+            return;
+        case DX_DO_PICKUP: dx_wfmt(S.hint, 96, S(STR_HN_PICK), kn); return;
+        case DX_DO_FROM_TRUNK: dx_wfmt(S.hint, 96, S(STR_HN_FROM_TRUNK), kn, car); return;
+        case DX_DO_TO_TRUNK: dx_wfmt(S.hint, 96, S(STR_HN_TO_TRUNK), kn); return;
+        case DX_DO_TO_BOAT: dx_wfmt(S.hint, 96, S(STR_HN_TO_BOAT), kn); return;
+        case DX_DO_THROW: dx_wfmt(S.hint, 96, S(STR_HN_THROW), kn, lake); return;
+        case DX_DO_DROP: dx_wfmt(S.hint, 96, S(STR_HN_DROP), kn); return;
+        default: break;
+        }
+        if (d.why == DX_WHY_TOO_CLOSE) { dx_wfmt(S.hint, 96, S(STR_HN_TOO_CLOSE), c.boat_travel, c.lake_min); return; }
+        if (d.why == DX_WHY_NEED_TRUNK_FIRST) { dx_wfmt(S.hint, 96, L"%ls", S(STR_HN_TRUNK_FIRST)); return; }
+        if (dx_bags_count(S.bags, DX_BAG_YERDE)) { dx_wfmt(S.hint, 96, S(STR_HN_GO_BAG), car); return; }
+        if (car) { dx_wfmt(S.hint, 96, S(STR_HN_GO_BOAT), kn, car); return; }
+        if (boat) { dx_wfmt(S.hint, 96, S(STR_HN_BOAT_OUT), kn, boat); return; }
+        if (S.target && S.dead && !dx_bags_active(S.bags)) {
+            dx_wfmt(S.hint, 96, S(STR_HN_GO_CORPSE), S.ppos_ok ? dx_dist(S.ppos, S.corpse_pos) : 0.0f);
+            return;
+        }
+        dx_wfmt(S.hint, 96, L"-");
+        return;
+    }
+    wchar_t kt[16];
+    if (!S.target) { dx_key_name(g_cfg.keys[DX_K_TARGET], kt, 16); dx_wfmt(S.hint, 96, S(STR_HN_PICK_TARGET), kt); return; }
+    wchar_t kv[16], kp[16];
+    dx_key_name(g_cfg.keys[DX_K_VEHICLE], kv, 16);
+    dx_key_name(g_cfg.keys[DX_K_TELEPORT], kp, 16);
+    dx_wfmt(S.hint, 96, S(STR_HN_ALIVE), kv, kp);
+}
+
+/* --------------------------------------------------------------- actions */
+/* the bought weapon level makes the target weaker: SET_ENTITY_HEALTH lowers the part above 100 */
+static void weapon_apply(uint64_t e) {
+    if (!g_cfg.weapon || !g_nat_ready) return;
+    const char *wn = dx_weapon_name[g_cfg.weapon];
+    uint64_t g[2], r[4];
+    if (!ent_guid(e, g)) { dlog("weapon %s: no guid for the target", wn); return; }
+    int hp = nat_call(NH_GET_ENTITY_HEALTH, g, 2, r) ? (int32_t)r[0] : -1;
+    int nh = dx_weapon_hp(hp, g_cfg.weapon);
+    if (hp < 0 || nh == hp) { dlog("weapon %s: target hp %d - nothing to weaken", wn, hp); return; }
+    uint64_t a[7] = { g[0], g[1], (uint64_t)(uint32_t)nh, 0, 0, 0, 0 };   /* no killer: nobody gets the blame */
+    int ok = nat_call(NH_SET_ENTITY_HEALTH, a, 7, r);
+    int back = nat_call(NH_GET_ENTITY_HEALTH, g, 2, r) ? (int32_t)r[0] : -1;
+    dlog("weapon %s: target hp %d -> %d, SET ok=%d, reads %d", wn, hp, nh, ok, back);
+}
+
+static void act_target(void) {
+    if (!g_base || !S.ppos_ok) { dlog("target: no player position yet"); return; }
+    if (g_cfg.night_only && S.clock_ok && !night_now()) {
+        dlog("target: daytime %02d:%02d - night only (%02d:00-%02d:00)", S.hh, S.mm, g_cfg.night_start, g_cfg.night_end);
+        return;
+    }
+    dx_pool p;
+    if (!open_pool(RVA_PED_POOL, &p, "ped")) return;
+    float d;
+    uint64_t e = dx_nearest(rd, &p, S.ppos, g_cfg.target_radius, S.player, NULL, NULL, &d);
+    if (!e) { dlog("target: no ped within %.0f m (pool max=%u)", g_cfg.target_radius, p.max); return; }
+    clear_target("new target");
+    S.target = e;
+    rd(e + DX_ENT_ID, &S.target_id, 4);
+    rd(e, &S.target_vt, 8);
+    dx_ent_pos(rd, e, &S.corpse_pos);
+    S.target_last = S.corpse_pos;
+    S.corpse = 0;
+    dlog("target set: ped=0x%llx id=%u dist=%.1f pos=(%.1f %.1f %.1f)", (unsigned long long)e, S.target_id, d,
+         S.corpse_pos.x, S.corpse_pos.y, S.corpse_pos.z);
+    set_marker(RVA_WP_ACTIVE, RVA_WP_POS, S.corpse_pos, "waypoint(target)");
+    update_health(1);
+    weapon_apply(e);
+}
+
+static void act_seat(void) {
+    if (!natives()) { dlog("seat: natives not available (no hook)"); return; }
+    if (!S.target) { dlog("seat: no target"); return; }
+    if (S.dead) { dlog("seat: target is dead"); return; }
+    if (!code_ok(FN_SEAT)) { dlog("seat: function unreadable"); return; }
+    dx_pool p;
+    if (!open_pool(RVA_VEH_POOL, &p, "vehicle")) return;
+    float d;
+    uint64_t v = dx_nearest(rd, &p, S.ppos, g_cfg.vehicle_radius, 0, filter_not_boat, NULL, &d);
+    if (!v) { dlog("seat: no vehicle within %.0f m", g_cfg.vehicle_radius); return; }
+    dx_vec3 vp;
+    dx_ent_pos(rd, v, &vp);
+    GAMEFN(fn_seat_t, FN_SEAT)(S.target, v, 0, g_cfg.rear_seat);
+    dlog("seat: ped=0x%llx -> veh=0x%llx (%.1f m) seat=%d", (unsigned long long)S.target, (unsigned long long)v, d, g_cfg.rear_seat);
+    add_probe(PROBE_SEAT, S.target, vp, 0);
+}
+
+static void act_room_set(void) {
+    if (!S.ppos_ok) { dlog("room: no player position"); return; }
+    EnterCriticalSection(&g_cfg_cs);
+    g_cfg.room_set = 1;
+    g_cfg.room = S.ppos;
+    LeaveCriticalSection(&g_cfg_cs);
+    cfg_save();
+    dlog("room set at (%.1f %.1f %.1f)", S.ppos.x, S.ppos.y, S.ppos.z);
+}
+
+static void act_room_gps(void) {
+    if (!g_cfg.room_set) { dlog("room gps: no room set"); return; }
+    set_marker(RVA_GPS_ACTIVE, RVA_GPS_POS, g_cfg.room, "gps(room)");
+}
+
+static void act_teleport(void) {
+    if (!natives()) { dlog("teleport: natives not available (no hook)"); return; }
+    if (!S.target) { dlog("teleport: no target"); return; }
+    if (!g_cfg.room_set) { dlog("teleport: no room set"); return; }
+    if (!code_ok(FN_TELEPORT)) { dlog("teleport: function unreadable"); return; }
+    _Alignas(16) float v[4] = { g_cfg.room.x, g_cfg.room.y, g_cfg.room.z, 0.0f };
+    GAMEFN(fn_teleport_t, FN_TELEPORT)(S.target, v, 0.0f, 0, 1, 0, 0);
+    dlog("teleport: ped=0x%llx -> room (%.1f %.1f %.1f)", (unsigned long long)S.target, v[0], v[1], v[2]);
+    S.tp_until = g_ticks + 180;
+    add_probe(PROBE_TELEPORT, S.target, g_cfg.room, 0);
+}
+
+static void do_shred(void) {
+    if (!natives()) { dlog("shred: natives not available (no hook)"); return; }
+    if (!ensure_bag_model()) return;
+    if (!code_ok(FN_DESTROY_PED)) { dlog("shred: destroy function unreadable"); return; }
+    static const float off[DX_BAGS][2] = { { 0.7f, 0.7f }, { -0.7f, 0.7f }, { 0.7f, -0.7f }, { -0.7f, -0.7f } };
+    dx_vec3 c = S.corpse_pos;
+    int accepted = 0;
+    dx_vec3 plan[DX_BAGS];
+    for (int i = 0; i < DX_BAGS; i++) {
+        plan[i] = dx_v3(c.x + off[i][0], c.y + off[i][1], c.z + 0.4f);
+        accepted += spawn_object(g_cfg.bag_hash, S.bag_model_id, plan[i]);
+    }
+    if (!accepted) {
+        dlog("shred: no spawn accepted - corpse left in place");
+        S.bag_model_ok = 0;  /* next try re-resolves the model */
+        return;
+    }
+    GAMEFN(fn_destroy_t, FN_DESTROY_PED)(S.target);
+    dlog("shred: ped=0x%llx id=%u destroyed, bags accepted=%d/4", (unsigned long long)S.target, S.target_id, accepted);
+    for (int i = 0; i < DX_BAGS; i++) {
+        memset(&S.bags[i], 0, sizeof S.bags[i]);
+        S.bags[i].state = DX_BAG_YERDE;
+        S.bags[i].pos = plan[i];
+    }
+    S.track_until = g_ticks + 600;
+    S.scan_cursor = 0;
+    S.corpse = 1;
+    cycle_start();
+    police_react("shred");
+    patrol_roll();
+    clear_target("shredded");
+}
+
+/* ---------------------------------------------------------------- market
+ * DEXTER money is the mod's own, kept in [economy]; the game's money is never touched. */
+static int pay_cash(int price, const char *what) {
+    EnterCriticalSection(&g_cfg_cs);
+    int before = g_cfg.cash, ok = dx_spend(&g_cfg.cash, price);
+    LeaveCriticalSection(&g_cfg_cs);
+    if (!ok) {
+        dlog("MARKET: %s costs $%d, cash only %d - not bought", what, price, before);
+        toast(4, S(STR_T_NO_MONEY), price, before);
+        return 0;
+    }
+    cfg_save();
+    dlog("MARKET: bought %s for $%d, cash %d -> %d", what, price, before, g_cfg.cash);
+    return 1;
+}
+
+/* clearing stars (bribe or a level 1-2 escape): CLEAR_PLAYER_WANTED_LEVEL + SET 0, checked 20 ticks
+   later; still wanted -> SET_MAX_WANTED_LEVEL 0 for a second, then the max back. A bribe that never
+   worked is refunded. */
+static int wanted_clear_start(int kind) {
+    if (S.bribe_check_at || S.bribe_restore_at) return 0;
+    uint64_t g[2], r[4];
+    int ok = g_nat_ready && nat_player(g) && nat_call(NH_CLEAR_PLAYER_WANTED_LEVEL, g, 2, r);
+    int how = wanted_set(0);
+    dlog("wanted clear (%s): CLEAR_PLAYER_WANTED_LEVEL ok=%d, SET 0 via %s", kind == 1 ? "bribe" : "fled", ok,
+         how == 1 ? "native" : how == 2 ? "impl" : "NOTHING");
+    S.clr_kind = kind;
+    S.bribe_stage = 1;
+    S.bribe_check_at = g_ticks + 20;
+    S.search_until = 0;   /* a cleared star does not come back */
+    if (kind == 1) S.no_escape = 1;
+    return 1;
+}
+
+static void bribe_update(void) {
+    const char *k = S.clr_kind == 1 ? "BRIBE" : "FLEE";
+    if (S.bribe_check_at && g_ticks >= S.bribe_check_at) {
+        S.bribe_check_at = 0;
+        int w = wanted_now();
+        if (w <= 0) {
+            dlog("%s clear worked (stage %d): wanted now %d, bribes left %d", k, S.bribe_stage, w, g_cfg.bribes);
+            toast(4, S.clr_kind == 1 ? S(STR_T_BRIBE_OK) : S(STR_T_FLED_OK));
+        } else if (S.bribe_stage == 1) {
+            uint64_t r[4], m = 0;
+            S.bribe_max = nat_call(NH_GET_MAX_WANTED_LEVEL, NULL, 0, r) ? (int32_t)r[0] : 5;
+            int ok = nat_call(NH_SET_MAX_WANTED_LEVEL, &m, 1, r);
+            dlog("%s: clear left wanted %d - SET_MAX_WANTED_LEVEL 0 (was %d) ok=%d", k, w, S.bribe_max, ok);
+            S.bribe_stage = 2;
+            S.bribe_restore_at = g_ticks + 30;
+        } else if (S.clr_kind == 1) {
+            EnterCriticalSection(&g_cfg_cs);
+            g_cfg.bribes++;
+            LeaveCriticalSection(&g_cfg_cs);
+            cfg_save();
+            S.no_escape = 0;
+            dlog("BRIBE failed: wanted still %d - bribe refunded (%d)", w, g_cfg.bribes);
+            toast(4, S(STR_T_BRIBE_REFUND));
+        } else {
+            dlog("FLEE clear failed: wanted still %d", w);
+            toast(4, S(STR_T_CLEAR_FAIL));
+        }
+    }
+    if (S.bribe_restore_at && g_ticks >= S.bribe_restore_at) {
+        S.bribe_restore_at = 0;
+        uint64_t r[4], m = (uint64_t)(S.bribe_max > 0 ? S.bribe_max : 5);
+        int ok = nat_call(NH_SET_MAX_WANTED_LEVEL, &m, 1, r);
+        dlog("%s: max wanted back to %d ok=%d", k, (int)m, ok);
+        S.bribe_check_at = g_ticks + 10;
+    }
+}
+
+static void market(int a) {
+    if (a >= DX_A_BUY_GEAR && a < DX_A_BUY_GEAR + DX_GEAR_COUNT) {
+        int g = a - DX_A_BUY_GEAR;
+        if (has_gear(g)) { toast(3, S(STR_T_HAVE_GEAR), dx_gear_text(g)); return; }
+        if (!pay_cash(dx_gear_price[g], dx_gear_name[g])) return;
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.gear |= 1 << g;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("gear now 0x%x", g_cfg.gear);
+        toast(5, S(STR_T_BOUGHT), dx_gear_text(g));
+        return;
+    }
+    switch (a) {
+    case DX_A_BRIBE_BUY:
+        if (!pay_cash(DX_PRICE_BRIBE, "bribe")) return;
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.bribes++;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        toast(4, S(STR_T_BRIBE_BOUGHT), g_cfg.bribes);
+        return;
+    case DX_A_BRIBE_USE: {
+        if (g_cfg.bribes <= 0) { toast(3, S(STR_T_NO_BRIBE)); return; }
+        if (S.bribe_check_at || S.bribe_restore_at) { toast(3, S(STR_T_CLEARING)); return; }
+        int w = wanted_now();
+        if (w == 0) { toast(3, S(STR_T_NOT_WANTED)); return; }
+        if (w < 0 || !g_nat_ready) { toast(3, S(STR_T_STARS_UNREAD)); return; }
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.bribes--;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("BRIBE used at wanted %d, bribes left %d", w, g_cfg.bribes);
+        S.flee_until = 0;
+        wanted_clear_start(1);
+        toast(3, S(STR_T_BRIBE_GIVEN));
+        return;
+    }
+    case DX_A_BUY_TIME:
+        if (!S.cyc_on || S.cyc_late || g_cfg.time_limit_min <= 0) { toast(3, S(STR_T_ONLY_TIMED)); return; }
+        if (!pay_cash(DX_PRICE_TIME, "extra time")) return;
+        S.extra_min += DX_TIME_BUY_MIN;
+        dlog("extra time: +%d min -> limit %d min", DX_TIME_BUY_MIN, cycle_limit());
+        toast(4, S(STR_T_TIME_ADDED), DX_TIME_BUY_MIN, cycle_limit());
+        return;
+    case DX_A_BUY_CLEANER:
+        if (!S.cyc_on) { toast(3, S(STR_T_ONLY_JOB)); return; }
+        if (!S.wit_max) { toast(3, S(STR_T_NO_WITNESS)); return; }
+        if (!pay_cash(DX_PRICE_CLEANER, "cleaner")) return;
+        dlog("cleaner: witnesses max %d -> %d (those still near count again)", S.wit_max, S.witnesses);
+        S.wit_max = S.witnesses;
+        toast(4, S(STR_T_CLEANER));
+        return;
+    case DX_A_BUY_WEAPON: {
+        if (g_cfg.weapon >= DX_WEAPON_MAX) { toast(3, S(STR_T_BEST_WEAPON)); return; }
+        int nw = g_cfg.weapon + 1;
+        if (!pay_cash(dx_weapon_price[nw - 1], dx_weapon_name[nw])) return;
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.weapon = nw;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("weapon now level %d (%s): target hp above 100 x%d%%, witness radius x%d%%", nw, dx_weapon_name[nw], dx_weapon_hp_pct[nw],
+             dx_weapon_wit_pct[nw]);
+        toast(5, S(STR_T_WEAPON), dx_weapon_text(nw));
+        return;
+    }
+    case DX_A_BUY_INSURE:
+        if (g_cfg.insured) { toast(3, S(STR_T_HAVE_INSURE)); return; }
+        if (!pay_cash(DX_PRICE_INSURE, "insurance")) return;
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.insured = 1;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        toast(4, S(STR_T_INSURED));
+        return;
+    default: break;
+    }
+}
+
+static void run_action(int a) {
+    if (a >= DX_A_BUY_GEAR && a <= DX_A_BUY_WEAPON) { market(a); return; }
+    switch (a) {
+    case DX_A_TARGET: act_target(); break;
+    case DX_A_SEAT: act_seat(); break;
+    case DX_A_TELEPORT: act_teleport(); break;
+    case DX_A_ROOM_SET: act_room_set(); break;
+    case DX_A_ROOM_GPS: act_room_gps(); break;
+    case DX_A_ACTION: act_main(); break;
+    case DX_A_CLONE_BAG: clone_bag_model(); break;
+    case DX_A_CANCEL: cycle_cancel(); break;
+    case DX_A_SKIP_NIGHT: skip_to_night(); break;
+    case DX_A_CLOCK_SCAN:
+        if (g_clock_hint < 0) { dlog("clock scan: enter the in-game time first"); break; }
+        if (g_base && !g_clock_busy) CloseHandle(CreateThread(NULL, 0, clock_thread, (LPVOID)1, 0, NULL));
+        break;
+    case DX_A_CLOCK_0: case DX_A_CLOCK_0 + 1: case DX_A_CLOCK_0 + 2: case DX_A_CLOCK_0 + 3: case DX_A_CLOCK_0 + 4: case DX_A_CLOCK_0 + 5:
+        clock_pick(a - DX_A_CLOCK_0);
+        break;
+    default: break;
+    }
+}
+
+/* ---------------------------------------------------------------- probes */
+static void run_probes(void) {
+    for (int i = 0; i < 8; i++) {
+        dx_probe *p = &S.probes[i];
+        if (p->kind == PROBE_NONE || g_ticks < p->at) continue;
+        dx_vec3 pos;
+        int ok = dx_ent_pos(rd, p->ent, &pos);
+        if (p->kind == PROBE_TELEPORT)
+            dlog("probe teleport: read_ok=%d pos=(%.1f %.1f %.1f) dist_to_room=%.1f", ok, pos.x, pos.y, pos.z, ok ? dx_dist(pos, p->expect) : -1.0f);
+        else if (p->kind == PROBE_SEAT)
+            dlog("probe seat: read_ok=%d dist_to_vehicle=%.1f", ok, ok ? dx_dist(pos, p->expect) : -1.0f);
+        p->kind = PROBE_NONE;
+    }
+}
+
+/* ---------------------------------------------------------------- camera */
+static void update_camera(void) {
+    S.cam_ok = 0;
+    if (!g_base || !S.ppos_ok) return;
+    dx_cam c;
+    float fov = 50.0f;
+    rd(g_base + RVA_CAM_FOV, &fov, 4);
+    uint64_t addrs[2] = { g_base + RVA_CAM, 0 };
+    rd(g_base + RVA_CAM, &addrs[1], 8);
+    float dists[2] = { -1, -1 };
+    for (int m = 0; m < 2; m++) {
+        if (!addrs[m]) continue;
+        if (!dx_cam_read(rd, addrs[m], &c)) continue;
+        dists[m] = dx_dist(c.pos, S.ppos);
+        if (dists[m] < 90.0f) {
+            c.fov = fov;
+            S.cam = c;
+            S.cam_ok = 1;
+            if (S.cam_mode != m + 1) {
+                dlog("camera: %s ok, dist_to_player=%.1f fov=%.1f", m ? "deref" : "inline", dists[m], fov);
+                S.cam_mode = m + 1;
+            }
+            return;
+        }
+    }
+    if (g_ticks - S.cam_fail_logged > 1800 || !S.cam_fail_logged) {
+        dlog("camera check failed: inline_dist=%.1f deref_dist=%.1f fov=%.1f - world labels off", dists[0], dists[1], fov);
+        S.cam_fail_logged = g_ticks ? g_ticks : 1;
+        S.cam_mode = 0;
+    }
+}
+
+/* ------------------------------------------------------------------ keys */
+static int game_foreground(void) {
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    if (!fg) return 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+#define ACTION_GAP 12   /* ticks, ~0.4 s between two J presses */
+static void poll_keys(void) {
+    int fg = game_foreground();
+    for (int i = 0; i < DX_K_COUNT; i++) {
+        int down = fg && (GetAsyncKeyState(g_cfg.keys[i]) & 0x8000) != 0;
+        int edge = down && !S.prev_keys[i];
+        S.prev_keys[i] = down;
+        if (!edge) continue;
+        switch (i) {
+        case DX_K_MENU: {
+            LONG v = InterlockedXor(&g_menu_open, 1) ^ 1;
+            dlog("menu %s", v ? "open" : "closed");
+            break;
+        }
+        case DX_K_HUD:
+            EnterCriticalSection(&g_cfg_cs);
+            g_cfg.hud_on = !g_cfg.hud_on;
+            LeaveCriticalSection(&g_cfg_cs);
+            cfg_save();
+            dlog("hud %s", g_cfg.hud_on ? "on" : "off");
+            break;
+        case DX_K_TELEPORT: run_action(DX_A_TELEPORT); break;
+        case DX_K_ROOM: run_action(DX_A_ROOM_SET); break;
+        case DX_K_ROOM_GPS: run_action(DX_A_ROOM_GPS); break;
+        case DX_K_VEHICLE: run_action(DX_A_SEAT); break;
+        case DX_K_TARGET: run_action(DX_A_TARGET); break;
+        case DX_K_ACTION:
+            if (S.action_at && g_ticks - S.action_at < ACTION_GAP) {   /* a second edge this soon would undo the first move */
+                dlog("action key ignored: %llu ms after the last one", (unsigned long long)((g_ticks - S.action_at) * 1000 / 30));
+                break;
+            }
+            S.action_at = g_ticks;
+            run_action(DX_A_ACTION);
+            break;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ tick */
+static void publish(void) {
+    dx_snap s;
+    memset(&s, 0, sizeof s);
+    s.native_state = (int)g_native_state;
+    s.base = g_base;
+    s.room_set = g_cfg.room_set;
+    s.room_dist = S.ppos_ok ? dx_dist(S.ppos, g_cfg.room) : 0;
+    s.lake_set = g_cfg.lake_set;
+    s.lake_dist = S.ppos_ok ? dx_dist(S.ppos, g_cfg.lake) : 0;
+    s.slay = g_cfg.slay;
+    if (S.target) {
+        s.target_valid = 1;
+        s.target_id = S.target_id;
+        dx_vec3 tp;
+        s.target_dist = (S.ppos_ok && dx_ent_pos(rd, S.target, &tp)) ? dx_dist(S.ppos, tp) : 0;
+        /* log 2: health comp is 0 while alive; dead then comes from the native, so the pulse is still known */
+        s.pulse = natives() ? !S.dead : -1;
+        s.target_health = S.health_ok ? S.target_health : -1.0f;
+        s.corpse_state = S.dead ? DX_CORPSE_DEAD : DX_CORPSE_ALIVE;
+        s.corpse_dist = S.ppos_ok ? dx_dist(S.ppos, S.corpse_pos) : 0;
+    } else if (dx_bags_active(S.bags)) s.corpse_state = DX_CORPSE_BAGGED;
+    for (int i = 0; i < DX_BAGS; i++) { s.bag_state[i] = S.bags[i].state; s.bag_tracked[i] = S.bags[i].ent != 0; }
+    if (g_cfg.bag_hash) dx_wfmt(s.bag_model, 48, L"%hs", g_cfg.bag_name[0] ? g_cfg.bag_name : "?");
+    else dx_wfmt(s.bag_model, 48, L"%ls", S(STR_V_BAG_MODEL_NONE));
+    if (S.toast_until > g_ticks) memcpy(s.hint, S.toast, sizeof s.hint);
+    else memcpy(s.hint, S.hint, sizeof s.hint);
+    s.cancel_armed = S.cancel_arm && g_ticks - S.cancel_arm <= 90;
+    s.st_clean = g_cfg.stats.clean; s.st_hot = g_cfg.stats.hot; s.st_escapes = g_cfg.stats.escapes; s.st_cancel = g_cfg.stats.cancelled;
+    for (int i = 0; i < DX_BAGS; i++) s.bag_att[i] = S.att[i];
+    s.level = level_now(); s.lvl_need = dx_level_need(g_cfg.slay);
+    s.cash = g_cfg.cash; s.earned = g_cfg.earned; s.best_pay = g_cfg.best_pay; s.streak = g_cfg.streak; s.best_streak = g_cfg.best_streak;
+    s.gear = g_cfg.gear; s.bribes = g_cfg.bribes; s.insured = g_cfg.insured; s.master = g_cfg.master; s.last_pay = S.last_pay;
+    s.event = S.cyc_on ? S.event : 0; s.contracts_need = S.contracts_need; s.contracts_done = S.contracts_done; s.extra_min = S.extra_min;
+    s.double_contract = g_cfg.double_contract; s.patrol_pct = g_cfg.patrol_pct; s.event_pct = g_cfg.event_pct;
+    s.weapon = g_cfg.weapon;
+    s.flee_left = S.flee_until > g_ticks ? (int)((S.flee_until - g_ticks) / 30) : -1;
+    s.patrol_left = S.patrol_at > g_ticks ? (int)((S.patrol_at - g_ticks) / 30) : -1;
+    s.cyc_stars = S.cyc_stars; s.cyc_limit = S.cyc_on ? cycle_limit() : g_cfg.time_limit_min;
+    if (S.target && S.dead && S.cam_ok) {
+        s.label_on = 1;
+        s.label_pos = dx_add(S.corpse_pos, dx_v3(0, 0, 1.0f));
+    }
+    s.cam_ok = S.cam_ok;
+    s.cam = S.cam;
+    s.menu_scale = g_cfg.menu_scale;
+    s.menu_pos = g_cfg.menu_pos;
+    s.hud_on = g_cfg.hud_on;
+    memcpy(s.keys, g_cfg.keys, sizeof s.keys);
+    s.witnesses = S.witnesses;
+    s.cyc_on = S.cyc_on;
+    s.cyc_late = S.cyc_late;
+    s.time_left = S.cyc_on ? dx_time_left(S.cyc_elapsed, cycle_limit()) : -1;
+    s.clock_ok = S.clock_ok; s.hh = S.hh; s.mm = S.mm; s.night = night_now();
+    s.night_only = g_cfg.night_only; s.night_start = g_cfg.night_start; s.night_end = g_cfg.night_end;
+    s.time_limit = g_cfg.time_limit_min;
+    EnterCriticalSection(&g_cfg_cs);
+    s.st_done = g_cfg.stats.done; s.st_late = g_cfg.stats.late; s.st_best = g_cfg.stats.best_s; s.st_avg = dx_stats_avg(&g_cfg.stats);
+    memcpy(s.hist, g_hist, sizeof s.hist);
+    s.hist_n = g_hist_n;
+    s.police_on = g_cfg.police_on; s.wanted_max = g_cfg.wanted_max;
+    LeaveCriticalSection(&g_cfg_cs);
+    s.wanted_cur = S.wanted_cur; s.wanted_score = S.wanted_score; s.wit_game = S.wit_game; s.nat_n = g_nat_ready ? g_nat_n : 0;
+    s.clock_state = (int)g_clock_state; s.clock_native = S.clock_native;
+    s.clock_hint = (int)g_clock_hint;
+    s.cand_n = (int)g_clk_n;
+    memcpy(s.cand_gs, S.cand_gs, sizeof s.cand_gs);
+    EnterCriticalSection(&g_cfg_cs);
+    LeaveCriticalSection(&g_cfg_cs);
+    EnterCriticalSection(&g_snap_cs);
+    g_snap = s;
+    LeaveCriticalSection(&g_snap_cs);
+}
+
+static void tick(void) {
+    g_ticks++;
+    mem_cache_reset();
+
+    S.ppos_ok = 0;
+    S.player = 0;
+    S.cur_veh = 0;
+    S.in_boat = 0;
+    if (g_base) {
+        rd(g_base + RVA_PLAYER, &S.player, 8);
+        S.ppos_ok = S.player && dx_ent_pos(rd, S.player, &S.ppos);
+        rd(g_base + RVA_CUR_VEHICLE, &S.cur_veh, 8);
+        S.in_boat = S.cur_veh && dx_vehicle_is_boat(rd, S.cur_veh);
+        if (g_ticks % 600 == 1)
+            dlog("heartbeat tick=%llu player=0x%llx pos_ok=%d pos=(%.1f %.1f %.1f) veh=0x%llx boat=%d", (unsigned long long)g_ticks,
+                 (unsigned long long)S.player, S.ppos_ok, S.ppos.x, S.ppos.y, S.ppos.z, (unsigned long long)S.cur_veh, S.in_boat);
+
+        if (S.target) check_target();
+        if (S.target) {
+            if (g_ticks % 6 == 0) update_health(0);
+            if (S.dead) dx_ent_pos(rd, S.target, &S.corpse_pos);
+        }
+        if (g_ticks % 15 == 0) update_witnesses();
+        if (g_ticks % 30 == 0) update_clock();
+        cycle_update();
+        if (g_ticks % 15 == 0) {
+            S.wanted_cur = wanted_now();
+            S.wanted_score = g_nat_ready ? nat_player_int(NH_GET_WANTED_SCORE, -1) : -1;
+            S.wit_game = game_witnesses();
+            cycle_wanted();
+        }
+        if (S.police_check_at && g_ticks >= S.police_check_at) {
+            dlog("police check: wanted now %d", wanted_now());
+            S.police_check_at = 0;
+        }
+        track_bags();
+        update_bags();
+        bags_check_attach();
+        patrol_update();
+        bribe_update();
+        flee_update();
+        if (g_cfg.hud_on || g_menu_open) update_camera();
+        run_probes();
+    }
+
+    poll_keys();
+    LONG pa = InterlockedExchange(&g_pending_action, 0);
+    if (pa) {
+        dlog("menu action %ld", pa);
+        run_action((int)pa);
+    }
+    toast_pump();
+    if (g_ticks % 5 == 0 || pa) make_hint();
+    publish();
+}
+
+/* --------------------------------------------------------------- overlay */
+static HWND g_ov, g_game;
+typedef struct { HWND best; long area; } enum_ctx;
+
+static BOOL CALLBACK enum_game(HWND h, LPARAM lp) {
+    enum_ctx *c = (enum_ctx *)lp;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId() || h == g_ov || !IsWindowVisible(h)) return TRUE;
+    if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    RECT rc;
+    GetClientRect(h, &rc);
+    if (rc.right < 640 || rc.bottom < 360) return TRUE;
+    long a = (long)rc.right * rc.bottom;
+    if (a > c->area) { c->area = a; c->best = h; }
+    return TRUE;
+}
+
+static LRESULT CALLBACK ov_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); return 0; }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void menu_activate(int action) {
+    if (action == DX_A_CLK_H || action == DX_A_CLK_M) {
+        LONG h = g_clock_hint;
+        if (h < 0) h = 12 * 3600;
+        else if (action == DX_A_CLK_H) h = (h + 3600) % 86400;
+        else h = (h / 3600) * 3600 + ((h / 60 % 60 + 5) % 60) * 60;
+        InterlockedExchange(&g_clock_hint, h);
+        return;
+    }
+    if (action == DX_A_SET_NIGHT || action == DX_A_SET_LIMIT || action == DX_A_SET_POLICE) {
+        static const int limits[] = { 0, 5, 10, 15, 20, 30 };
+        EnterCriticalSection(&g_cfg_cs);
+        if (action == DX_A_SET_NIGHT) g_cfg.night_only = !g_cfg.night_only;
+        else if (action == DX_A_SET_POLICE) g_cfg.police_on = !g_cfg.police_on;
+        else {
+            int k = 0;
+            for (int i = 0; i < 6; i++) if (g_cfg.time_limit_min >= limits[i]) k = i;
+            g_cfg.time_limit_min = limits[(k + 1) % 6];
+        }
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("setting changed: night_only=%d time_limit_min=%d police_on=%d", g_cfg.night_only, g_cfg.time_limit_min, g_cfg.police_on);
+        return;
+    }
+    if (action == DX_A_SET_LANG) {
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.lang = g_cfg.lang == DX_LANG_EN ? DX_LANG_TR : DX_LANG_EN;
+        dx_lang_set(g_cfg.lang);
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("setting changed: lang=%s", g_cfg.lang == DX_LANG_EN ? "en" : "tr");
+        return;
+    }
+    if (action == DX_A_SET_SCALE || action == DX_A_SET_POS || action == DX_A_SET_HUD) {
+        static const float scales[] = { 0.85f, 1.0f, 1.15f, 1.3f, 1.5f };
+        EnterCriticalSection(&g_cfg_cs);
+        if (action == DX_A_SET_SCALE) {
+            int k = 0;
+            for (int i = 0; i < 5; i++) if (g_cfg.menu_scale >= scales[i] - 0.01f) k = i;
+            g_cfg.menu_scale = scales[(k + 1) % 5];
+        } else if (action == DX_A_SET_POS) g_cfg.menu_pos = (g_cfg.menu_pos + 1) & 3;
+        else g_cfg.hud_on = !g_cfg.hud_on;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("setting changed: scale=%.2f pos=%d hud=%d", g_cfg.menu_scale, g_cfg.menu_pos, g_cfg.hud_on);
+        return;
+    }
+    if (action != DX_A_NONE) InterlockedExchange(&g_pending_action, action);
+}
+
+static DWORD WINAPI overlay_thread(LPVOID unused) {
+    (void)unused;
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = ov_proc;
+    wc.hInstance = g_self;
+    wc.lpszClassName = L"DexterOverlay";
+    RegisterClassW(&wc);
+
+    dx_fonts fonts;
+    memset(&fonts, 0, sizeof fonts);
+    dx_menu menu = { 0, 1, 0 };
+    HDC mdc = NULL;
+    HBITMAP bmp = NULL;
+    HGDIOBJ oldbmp = NULL;
+    int bw = 0, bh = 0;
+    ULONGLONG last_find = 0;
+    int pu = 0, pd = 0, pl = 0, pr = 0, pe = 0, plb = 0;
+    LONG cur_ex = 0;
+    HWND logged_game = NULL;
+    int open_logged = 0;
+
+    while (!g_quit) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+
+        dx_snap s;
+        EnterCriticalSection(&g_snap_cs);
+        s = g_snap;
+        LeaveCriticalSection(&g_snap_cs);
+        int open = g_menu_open != 0;
+        if (!(s.hud_on || open)) {
+            if (g_ov && IsWindowVisible(g_ov)) ShowWindow(g_ov, SW_HIDE);
+            Sleep(50);
+            continue;
+        }
+        ULONGLONG now = GetTickCount64();
+        HWND fgr0 = GetForegroundWindow();
+        if (fgr0) fgr0 = GetAncestor(fgr0, GA_ROOT);
+        if (g_game && fgr0 == g_game && IsWindowVisible(g_game)) last_find = now;   /* keep the window in front */
+        if (!g_game || !IsWindow(g_game) || !IsWindowVisible(g_game) || now - last_find > 2000) {
+            enum_ctx c = { NULL, 0 };
+            EnumWindows(enum_game, (LPARAM)&c);
+            g_game = c.best;
+            last_find = now;
+            if (g_game && g_game != logged_game) {
+                RECT rc;
+                GetClientRect(g_game, &rc);
+                dlog("overlay: game window 0x%llx client %ldx%ld", (unsigned long long)(uintptr_t)g_game, rc.right, rc.bottom);
+                logged_game = g_game;
+            }
+        }
+        if (!g_game) { if (g_ov) ShowWindow(g_ov, SW_HIDE); Sleep(100); continue; }
+        if (!g_ov) {
+            g_ov = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                   L"DexterOverlay", L"", WS_POPUP, 0, 0, 16, 16, NULL, NULL, g_self, NULL);
+            if (!g_ov) { dlog("overlay: CreateWindowEx failed %lu", GetLastError()); Sleep(1000); continue; }
+            SetLayeredWindowAttributes(g_ov, RGB(1, 0, 1), 0, LWA_COLORKEY);
+            cur_ex = GetWindowLongW(g_ov, GWL_EXSTYLE);
+            dlog("overlay: window created (windowed/borderless only)");
+        }
+        HWND fg = GetForegroundWindow();
+        HWND fg_root = fg ? GetAncestor(fg, GA_ROOT) : NULL;
+        DWORD fg_pid = 0;
+        if (fg_root) GetWindowThreadProcessId(fg_root, &fg_pid);
+        /* the window in front belongs to the game process (the host may present through a
+           window other than the largest one): follow that one */
+        if (fg_root && fg_root != g_ov && fg_pid == GetCurrentProcessId() && fg_root != g_game) {
+            RECT fr;
+            GetClientRect(fg_root, &fr);
+            if (fr.right >= 640 && fr.bottom >= 360) {
+                dlog("overlay: following foreground game window 0x%llx client %ldx%ld (was 0x%llx)",
+                     (unsigned long long)(uintptr_t)fg_root, fr.right, fr.bottom, (unsigned long long)(uintptr_t)g_game);
+                g_game = fg_root;
+                logged_game = g_game;
+                last_find = now;
+            }
+        }
+        int game_fg = fg_root && (fg_pid == GetCurrentProcessId());
+        if (open && !open_logged) {
+            RECT gr = { 0 };
+            wchar_t cls[64] = L"";
+            if (fg_root) GetClassNameW(fg_root, cls, 64);
+            GetWindowRect(g_game, &gr);
+            dlog("overlay on menu open: game=0x%llx rect=(%ld %ld %ld %ld) fg=0x%llx fg_pid_ok=%d iconic=%d",
+                 (unsigned long long)(uintptr_t)g_game, gr.left, gr.top, gr.right, gr.bottom, (unsigned long long)(uintptr_t)fg_root,
+                 fg_pid == GetCurrentProcessId(), IsIconic(g_game) ? 1 : 0);
+            open_logged = 1;
+        }
+        if (!open) open_logged = 0;
+        if (!game_fg || IsIconic(g_game)) { ShowWindow(g_ov, SW_HIDE); Sleep(100); continue; }
+
+        RECT cr;
+        GetClientRect(g_game, &cr);
+        POINT o = { 0, 0 };
+        ClientToScreen(g_game, &o);
+        int W = cr.right, H = cr.bottom;
+        SetWindowPos(g_ov, HWND_TOPMOST, o.x, o.y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+        LONG want = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if (!open) want |= WS_EX_TRANSPARENT;
+        if ((cur_ex & WS_EX_TRANSPARENT) != (want & WS_EX_TRANSPARENT)) {
+            SetWindowLongW(g_ov, GWL_EXSTYLE, want);
+            cur_ex = want;
+        }
+
+        if (!mdc || W != bw || H != bh) {
+            if (mdc) { SelectObject(mdc, oldbmp); DeleteObject(bmp); DeleteDC(mdc); }
+            HDC sdc = GetDC(g_ov);
+            mdc = CreateCompatibleDC(sdc);
+            bmp = CreateCompatibleBitmap(sdc, W, H);
+            oldbmp = SelectObject(mdc, bmp);
+            ReleaseDC(g_ov, sdc);
+            bw = W; bh = H;
+        }
+        dx_fill(mdc, 0, 0, W, H, RGB(1, 0, 1));
+
+        float sc = dx_metrics_for(s.menu_scale).s;
+        int margin = dx_S(sc, 24);
+        if (open) {
+            dx_metrics M = dx_metrics_for(s.menu_scale);
+            dx_row rows[DX_MAX_ROWS];
+            int n = dx_rows(&s, menu.tab, rows);
+            int x, y;
+            dx_corner(s.menu_pos, W, H, M.w, M.h, margin, &x, &y);
+
+            int ku = (GetAsyncKeyState(VK_UP) & 0x8000) != 0, kd = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+            int kl = (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0, kr = (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0;
+            int ke = (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0, lb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            if (menu.sel >= n || rows[menu.sel].kind == DX_ROW_SECTION) { menu.sel = dx_first_selectable(rows, n); menu.scroll = 0; }
+            if (ku && !pu) dx_menu_move(&menu, rows, n, -1, M.vis);
+            if (kd && !pd) dx_menu_move(&menu, rows, n, +1, M.vis);
+            if ((kl && !pl) || (kr && !pr)) {
+                menu.tab = (menu.tab + (kr ? 1 : DX_TABS - 1)) % DX_TABS;
+                n = dx_rows(&s, menu.tab, rows);
+                menu.sel = dx_first_selectable(rows, n);
+                menu.scroll = 0;
+            }
+            if (ke && !pe && menu.sel < n) menu_activate(rows[menu.sel].action);
+            if (lb && !plb) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(g_ov, &pt);
+                int idx;
+                int hit = dx_menu_hit(&s, &menu, x, y, pt.x, pt.y, &idx);
+                if (hit == 1) {
+                    menu.tab = idx;
+                    n = dx_rows(&s, menu.tab, rows);
+                    menu.sel = dx_first_selectable(rows, n);
+                    menu.scroll = 0;
+                } else if (hit == 2 && idx < n && rows[idx].kind != DX_ROW_SECTION) {
+                    menu.sel = idx;
+                    menu_activate(rows[idx].action);
+                }
+            }
+            pu = ku; pd = kd; pl = kl; pr = kr; pe = ke; plb = lb;
+            dx_draw_menu(mdc, x, y, &s, &menu, &fonts);
+        } else {
+            pu = pd = pl = pr = pe = plb = 0;
+            int x, y;
+            dx_corner(s.menu_pos, W, H, dx_hud_w(sc), dx_hud_h(sc), margin, &x, &y);
+            dx_draw_hud(mdc, x, y, &s, &fonts);
+        }
+        if (s.label_on && s.cam_ok) {
+            float sx, sy;
+            if (dx_project(&s.cam, (float)W, (float)H, s.label_pos, &sx, &sy)) {
+                wchar_t kn[16], t[32];
+                dx_key_name(s.keys[DX_K_ACTION], kn, 16);
+                dx_wfmt(t, 32, L"SHRED [%ls]", kn);
+                dx_draw_label(mdc, (int)sx, (int)sy, t, sc, &fonts);
+            }
+        }
+        HDC wdc = GetDC(g_ov);
+        BitBlt(wdc, 0, 0, W, H, mdc, 0, 0, SRCCOPY);
+        ReleaseDC(g_ov, wdc);
+        Sleep(33);
+    }
+    return 0;
+}
+
+/* ----------------------------------------------------------------- threads */
+static DWORD WINAPI fallback_thread(LPVOID unused) {
+    (void)unused;
+    while (!g_quit && !g_hooked) {
+        tick_guarded();
+        Sleep(33);
+    }
+    dlog("fallback tick thread stopped (hooked=%ld)", g_hooked);
+    return 0;
+}
+
+static DWORD WINAPI init_thread(LPVOID unused) {
+    (void)unused;
+    cfg_load();
+    if (GetFileAttributesW(g_ini) == INVALID_FILE_ATTRIBUTES) dlog("ini not found, writing defaults");
+    dx_lang_set(g_cfg.lang);
+    dlog("lang loaded: %s (TR strings %d, EN strings %d, ids %d)", g_cfg.lang == DX_LANG_EN ? "en" : "tr", dx_str_filled(DX_LANG_TR),
+         dx_str_filled(DX_LANG_EN), STR_COUNT);
+    cfg_save();
+    cfg_log_keys();
+    hist_load();
+    make_hint();
+    publish();
+    CloseHandle(CreateThread(NULL, 0, overlay_thread, NULL, 0, NULL));
+    CloseHandle(CreateThread(NULL, 0, fallback_thread, NULL, 0, NULL));
+
+    uint64_t b = 0;
+    for (int attempt = 1; attempt <= 300 && !g_quit; attempt++) {  /* 10 minutes */
+        b = find_base(attempt);
+        if (b) break;
+        Sleep(2000);
+    }
+    if (!b) { dlog("image base NOT found after 10 minutes - mod stays idle"); return 0; }
+    g_base = b;
+    if (install_hook()) {
+        InterlockedExchange(&g_native_state, DX_NATIVE_HOOKED);
+        InterlockedExchange(&g_hooked, 1);
+        dlog("native mode: hooked, ticking on the game thread");
+        nat_build();
+        CloseHandle(CreateThread(NULL, 0, clock_thread, NULL, 0, NULL));
+    } else {
+        InterlockedExchange(&g_native_state, DX_NATIVE_READONLY);
+        dlog("read-only mode: no natives (teleport/seat/shred disabled)");
+    }
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_self = h;
+        DisableThreadLibraryCalls(h);
+        InitializeCriticalSection(&g_log_cs);
+        InitializeCriticalSection(&g_cfg_cs);
+        InitializeCriticalSection(&g_snap_cs);
+        g_t0 = GetTickCount64();
+        wchar_t dir[MAX_PATH];
+        DWORD n = GetModuleFileNameW(h, dir, MAX_PATH);
+        while (n > 0 && dir[n - 1] != L'\\' && dir[n - 1] != L'/') n--;
+        dir[n] = 0;
+        _snwprintf(g_ini, MAX_PATH, L"%lsdexter.ini", dir);
+        _snwprintf(g_logpath, MAX_PATH, L"%lsdexter.log", dir);
+        _snwprintf(g_histpath, MAX_PATH, L"%lsdexter_history.txt", dir);
+        g_log = _wfopen(g_logpath, L"w");
+        dlog("DEXTER %s loaded, pid=%lu, host module=0x%llx", DX_VERSION_A, GetCurrentProcessId(),
+             (unsigned long long)(uintptr_t)GetModuleHandleW(NULL));
+        HANDLE t = CreateThread(NULL, 0, init_thread, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
+        /* FreeLibrary (not process exit): undo the patch so the game does not call into freed code */
+        InterlockedExchange(&g_quit, 1);
+        if (g_hooked && g_base) {
+            DWORD old;
+            uint64_t cs = g_base + k_pairs[0].cs;
+            if (VirtualProtect((void *)(uintptr_t)cs, 5, PAGE_EXECUTE_READWRITE, &old)) {
+                memcpy((void *)(uintptr_t)cs, g_orig5, 5);
+                VirtualProtect((void *)(uintptr_t)cs, 5, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)cs, 5);
+            }
+        }
+        if (g_log) { dlog("unloaded"); fclose(g_log); g_log = NULL; }
+    }
+    return TRUE;
+}

@@ -1,0 +1,9 @@
+dexter.log
+dexter.ini
+*.bak
+*.bak2
+build/
+dist/*.pdb
+dist/*.lib
+dist/*.exe
+*.zip

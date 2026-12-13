@@ -1,0 +1,15 @@
+@echo off
+setlocal
+set ZIG=C:\Users\sami\tools\zig-x86_64-windows-0.17.1\zig.exe
+cd /d %~dp0
+if not exist dist mkdir dist
+echo [1/4] dexter.dll
+"%ZIG%" cc -shared -O2 -Wall -Wextra -finput-charset=UTF-8 -o dist\dexter.dll src\dexter.c -lm -lgdi32 -luser32 || exit /b 1
+echo [2/4] unit tests
+"%ZIG%" cc -O2 -Wall -Wextra -finput-charset=UTF-8 -o dist\test_logic.exe tests\test_logic.c -lm || exit /b 1
+dist\test_logic.exe || exit /b 1
+echo [3/4] smoke host
+"%ZIG%" cc -O2 -Wall -Wextra -finput-charset=UTF-8 -municode -o dist\smoke_host.exe tools\smoke_host.c || exit /b 1
+echo [4/4] menu preview
+"%ZIG%" cc -O2 -Wall -Wextra -finput-charset=UTF-8 -municode -Wno-unused-function -o dist\menu_preview.exe tools\menu_preview.c -lm -lgdi32 -luser32 || exit /b 1
+echo OK

@@ -1,0 +1,31 @@
+# Changelog
+
+## 0.9.0-beta — 2026-12-13
+
+First public release.
+
+### The loop
+- Pick a target, bring it to your kill room, SHRED it into 4 bags and sink them in the lake.
+- Carry, trunk and boat handling with one action key (J), with an on-screen hint for the next step.
+- Time limit per job (default 10 min), optional night-only rule, game clock read from the game.
+
+### Witnesses and police
+- A witness must be within 20 m, alive, on your height level and facing you.
+- Police from level 1, scaling with level: 1 star you can run from (40 m in 15 s), then one star per witness, then a longer search, then patrols.
+
+### Levels and economy
+- 10 levels (one per 3 slays) with new rules at levels 3, 5, 7, 9 and 10.
+- Pay per job with clean, fast, witness and late modifiers, plus clean-streak multipliers.
+- Random events (rain, rush client, special order, hot zone, quiet night).
+- DEXTER MARKET: gear, weapon upgrades and supplies (bribe, extra time, cleaner, insurance).
+- Records and a victim history (`mods\dexter_history.txt`).
+
+### Interface
+- In-game menu (7 tabs) and HUD, drawn as an overlay.
+- English and Turkish: switch in SETTINGS > DİL / LANGUAGE or with `lang=` in `dexter.ini`. The menu width follows the longer texts.
+- All keys configurable in `dexter.ini`.
+
+### Known limitations
+- Supports game build 1.0.2.1 only.
+- The overlay needs windowed or borderless mode.
+- See README for the full list.
