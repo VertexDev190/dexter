@@ -22,7 +22,7 @@ First public release.
 
 ### Interface
 - In-game menu (7 tabs) and HUD, drawn as an overlay.
-- English and Turkish: switch in SETTINGS > DİL / LANGUAGE or with `lang=` in `dexter.ini`. The menu width follows the longer texts.
+- English and Turkish: switch in SETTINGS > DİL / LANGUAGE or with `lang=` in `dexter.ini`. The first start picks the Windows UI language. The menu width follows the longer texts.
 - All keys configurable in `dexter.ini`.
 
 ### Known limitations

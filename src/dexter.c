@@ -235,6 +235,10 @@ static void ini_put(const wchar_t *sec, const wchar_t *key, const wchar_t *fmt, 
     WritePrivateProfileStringW(sec, key, buf, g_ini);
 }
 
+/* language picked from the Windows UI language because the ini had no lang (logged once) */
+static int g_lang_auto;
+static LANGID g_lang_ui;
+
 static void cfg_load(void) {
     dx_cfg c;
     memset(&c, 0, sizeof c);
@@ -245,8 +249,14 @@ static void cfg_load(void) {
     c.menu_pos = ini_i(L"hud", "menu_pos", 0) & 3;
     {
         wchar_t lb[16];
-        GetPrivateProfileStringW(L"hud", L"lang", L"tr", lb, 16, g_ini);
-        c.lang = (_wcsicmp(lb, L"en") == 0) ? DX_LANG_EN : DX_LANG_TR;
+        GetPrivateProfileStringW(L"hud", L"lang", L"", lb, 16, g_ini);
+        if (_wcsicmp(lb, L"en") == 0) c.lang = DX_LANG_EN;
+        else if (_wcsicmp(lb, L"tr") == 0) c.lang = DX_LANG_TR;
+        else {   /* first start (or an unknown value): Turkish Windows UI -> tr, anything else -> en */
+            g_lang_ui = GetUserDefaultUILanguage();
+            g_lang_auto = 1;
+            c.lang = PRIMARYLANGID(g_lang_ui) == LANG_TURKISH ? DX_LANG_TR : DX_LANG_EN;
+        }
     }
     c.room_set = ini_i(L"room", "room_set", 0);
     c.room = dx_v3(ini_f(L"room", L"room_x", 0), ini_f(L"room", L"room_y", 0), ini_f(L"room", L"room_z", 0));
@@ -326,7 +336,10 @@ static void cfg_save(void) {
     ini_put(L"hud", L"hud_enabled", L"%d", c.hud_on);
     ini_put(L"hud", L"menu_scale", L"%.2f", c.menu_scale);
     ini_put(L"hud", L"menu_pos", L"%d", c.menu_pos);
-    ini_put(L"hud", L"lang", L"%ls", c.lang == DX_LANG_EN ? L"en" : L"tr");
+    /* when the language came from the Windows UI language, keep it out of the ini so
+       another user with another Windows language still gets their own default */
+    if (g_lang_auto) ini_put(L"hud", L"lang", L"");
+    else ini_put(L"hud", L"lang", L"%ls", c.lang == DX_LANG_EN ? L"en" : L"tr");
     ini_put(L"room", L"room_set", L"%d", c.room_set);
     ini_put(L"room", L"room_x", L"%.3f", c.room.x);
     ini_put(L"room", L"room_y", L"%.3f", c.room.y);
@@ -2689,6 +2702,7 @@ static void menu_activate(int action) {
         EnterCriticalSection(&g_cfg_cs);
         g_cfg.lang = g_cfg.lang == DX_LANG_EN ? DX_LANG_TR : DX_LANG_EN;
         dx_lang_set(g_cfg.lang);
+        g_lang_auto = 0;   /* an explicit pick is written to the ini from now on */
         LeaveCriticalSection(&g_cfg_cs);
         cfg_save();
         dlog("setting changed: lang=%s", g_cfg.lang == DX_LANG_EN ? "en" : "tr");
@@ -2907,8 +2921,12 @@ static DWORD WINAPI init_thread(LPVOID unused) {
     cfg_load();
     if (GetFileAttributesW(g_ini) == INVALID_FILE_ATTRIBUTES) dlog("ini not found, writing defaults");
     dx_lang_set(g_cfg.lang);
-    dlog("lang loaded: %s (TR strings %d, EN strings %d, ids %d)", g_cfg.lang == DX_LANG_EN ? "en" : "tr", dx_str_filled(DX_LANG_TR),
-         dx_str_filled(DX_LANG_EN), STR_COUNT);
+    if (g_lang_auto)
+        dlog("lang loaded: %s (auto, Windows UI 0x%04X) (TR strings %d, EN strings %d, ids %d)", g_cfg.lang == DX_LANG_EN ? "en" : "tr",
+             (unsigned)g_lang_ui, dx_str_filled(DX_LANG_TR), dx_str_filled(DX_LANG_EN), STR_COUNT);
+    else
+        dlog("lang loaded: %s (ini) (TR strings %d, EN strings %d, ids %d)", g_cfg.lang == DX_LANG_EN ? "en" : "tr",
+             dx_str_filled(DX_LANG_TR), dx_str_filled(DX_LANG_EN), STR_COUNT);
     cfg_save();
     cfg_log_keys();
     hist_load();

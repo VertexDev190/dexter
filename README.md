@@ -15,7 +15,8 @@ Clean work pays, sloppy work brings witnesses and police, and the money goes int
 Copy `dexter.dll` to the game's `mods\` folder. Done.
 
 On first start DEXTER writes `mods\dexter.ini` (settings, keys, progress) and `mods\dexter.log`.
-Language: the menu row **SETTINGS > DİL / LANGUAGE** (applies at once), or `lang=en` / `lang=tr` under `[hud]` in `dexter.ini`.
+On the first start the language follows Windows: Turkish Windows starts in Turkish, any other in English.
+To change it later: the menu row **SETTINGS > DİL / LANGUAGE** (applies at once), or `lang=en` / `lang=tr` under `[hud]` in `dexter.ini`.
 
 ## Keys
 
@@ -88,7 +89,8 @@ Temiz iş para getirir. Dikkatsiz iş tanık ve polis getirir. Kazandığın par
 **Gereksinimler:** GTA VI Xbox build 1.0.2.1, LARP (ya da VIctory/darner) altında. Sadece Windows.
 
 **Kurulum:** `dexter.dll` dosyasını oyunun `mods\` klasörüne kopyala. Bu kadar.
-Dil: menüde **AYAR > DİL / LANGUAGE** satırı (anında uygulanır) ya da `dexter.ini` içinde `[hud]` altında `lang=tr` / `lang=en`.
+Dil ilk açılışta Windows diline göre seçilir: Türkçe Windows ise Türkçe, değilse İngilizce.
+Sonradan değiştirmek için: menüde **AYAR > DİL / LANGUAGE** satırı (anında uygulanır) ya da `dexter.ini` içinde `[hud]` altında `lang=tr` / `lang=en`.
 
 **Tuşlar:** F1 menü · F2 HUD · F3 odaya ışınla · F4 odayı kur · Home odaya GPS · End araca oturt · K hedef seç · J işlem (SHRED / al / koy / at).
 Hepsi `dexter.ini` içindeki `[keys]` bölümünden değiştirilebilir.
