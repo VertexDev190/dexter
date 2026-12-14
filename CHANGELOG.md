@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0-beta — unreleased
+## 0.10.0-beta — 2026-12-14
 
 ### The Code, stalking, blood, detective
 - CASES tab: up to 3 case files on real peds (name, sin, reward, search circle on the map). Code rule: killing someone not on the board costs pay and suspicion.

@@ -3,7 +3,7 @@
 DEXTER turns the city into a night-shift job: pick a target, make it quiet, and get rid of every trace before the clock runs out.
 Clean work pays, sloppy work brings witnesses and police, and the money goes into the DEXTER MARKET.
 
-> Version **0.10.0-beta** (unreleased). Menus in English and Turkish.
+> Version **0.10.0-beta**. Menus in English and Turkish.
 
 ## Requirements
 
