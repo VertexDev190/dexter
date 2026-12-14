@@ -705,4 +705,123 @@ static inline const dx_nat *dx_nat_find(const dx_nat *t, int n, uint64_t h) {
     return NULL;
 }
 
+/* ======================================================== the Code: case files
+ * Each night a board of up to 3 case files. A file is a real ped picked from the pool
+ * (80-400 m away), shown only as a name, a sin and a search circle. Killing the file's
+ * ped pays the file; killing anyone else while the Code is on breaks it. */
+#define DX_CASES          3
+#define DX_CASE_MIN_DIST  80.0f
+#define DX_CASE_MAX_DIST  400.0f
+#define DX_CASE_AREA      60.0f    /* radius of the search circle shown on the map */
+#define DX_CASE_SENSE     25.0f    /* this close the HUD says the file's ped is near */
+enum { DX_SIN_LOANSHARK, DX_SIN_ARSON, DX_SIN_KILLER, DX_SIN_TRAFFICKER, DX_SIN_DRUNK, DX_SIN_BLACKMAIL, DX_SIN_COUNT };
+static const int dx_sin_tier[DX_SIN_COUNT] = { 1, 2, 3, 3, 1, 2 };
+static const int dx_case_pay[4] = { 0, 600, 900, 1400 };   /* by tier */
+static const char *const dx_sin_name[DX_SIN_COUNT] = { "loan shark", "arsonist", "killer", "trafficker", "drunk driver", "blackmailer" };
+#define DX_INNOCENT_PEN  300
+#define DX_STALK_BONUS   300
+
+static const char *const dx_first_m[12] = { "Victor", "Raul", "Dmitri", "Marco", "Leon", "Curtis", "Andre", "Hector", "Wade", "Silas", "Nico", "Boyd" };
+static const char *const dx_first_f[12] = { "Lena", "Rosa", "Tanya", "Carla", "Mona", "Ines", "Daria", "Vera", "Gloria", "Nadia", "Ruth", "Selma" };
+static const char *const dx_last[16] = { "Kessler", "Varga", "Morrow", "Pruitt", "Salas", "Dunn", "Okafor", "Brandt",
+                                         "Lowe", "Castell", "Reyes", "Haddad", "Novak", "Crane", "Ibarra", "Teague" };
+
+/* "First Last" from a seed (ASCII; names read the same in every language) */
+static inline void dx_case_name(uint32_t seed, int male, char *out, size_t n) {
+    const char *f = male ? dx_first_m[seed % 12] : dx_first_f[seed % 12];
+    const char *l = dx_last[(seed / 12) % 16];
+    size_t o = 0;
+    for (const char *s = f; *s && o + 1 < n; s++) out[o++] = *s;
+    if (o + 1 < n) out[o++] = ' ';
+    for (const char *s = l; *s && o + 1 < n; s++) out[o++] = *s;
+    out[o] = 0;
+}
+
+/* centre of the search circle: the ped's spot moved up to `off` metres, so the ped is inside
+   the circle but not in its middle. u, v in [0,1). */
+static inline dx_vec3 dx_case_area(dx_vec3 ped, float u, float v, float off) {
+    float a = u * 6.2831853f, r = sqrtf(v) * off;
+    return dx_v3(ped.x + cosf(a) * r, ped.y + sinf(a) * r, ped.z);
+}
+
+/* pay change of the Code for one finished job (after dx_payout).
+   guilty: files closed, bonus: their pay + stalk bonus; innocent: wrong victims. */
+static inline int dx_code_pay(int total, int innocent, int bonus) {
+    if (innocent > 0) {
+        if (total > 0) total /= 2;
+        total -= DX_INNOCENT_PEN * innocent;
+    }
+    return total + bonus;
+}
+
+/* ------------------------------------------------------------ stalking
+ * Before the kill, trail the file's ped: 12-45 m away. Closer gives nothing; facing you
+ * within 20 m means you were spotted. */
+#define DX_STALK_NEAR  12.0f
+#define DX_STALK_FAR   45.0f
+#define DX_STALK_SEEN  20.0f
+#define DX_STALK_SECS  20
+#define DX_STALK_DOT   0.5f
+#define DX_STALK_LOSS  5.0f     /* seconds of progress lost when spotted */
+enum { DX_ST_FAR, DX_ST_CLOSE, DX_ST_TRAIL, DX_ST_SPOTTED };
+static inline int dx_stalk_state(float dist, int facing_you) {
+    if (dist > DX_STALK_FAR) return DX_ST_FAR;
+    if (facing_you && dist < DX_STALK_SEEN) return DX_ST_SPOTTED;
+    if (dist < DX_STALK_NEAR) return DX_ST_CLOSE;
+    return DX_ST_TRAIL;
+}
+
+/* ------------------------------------------------------------ suspicion
+ * 0-100, kept in the ini. Full: a detective tails you on the next job. */
+#define DX_SUS_MAX       100
+#define DX_SUS_WIT       8
+#define DX_SUS_WIT_CAP   40
+#define DX_SUS_LATE      15
+#define DX_SUS_INNOCENT  30
+#define DX_SUS_BLOOD     12
+#define DX_SUS_SPOTTED   5
+#define DX_SUS_CLEAN     15     /* a clean job lowers it */
+#define DX_SUS_LOST      60     /* after losing the detective */
+#define DX_SUS_CAUGHT    50     /* after being caught */
+static inline int dx_sus_clamp(int s) { return s < 0 ? 0 : s > DX_SUS_MAX ? DX_SUS_MAX : s; }
+static inline int dx_sus_job(int sus, int witnesses, int late, int innocent, int blood, int clean) {
+    int w = witnesses * DX_SUS_WIT;
+    if (w > DX_SUS_WIT_CAP) w = DX_SUS_WIT_CAP;
+    sus += w + (late ? DX_SUS_LATE : 0) + innocent * DX_SUS_INNOCENT + blood * DX_SUS_BLOOD;
+    if (clean) sus -= DX_SUS_CLEAN;
+    return dx_sus_clamp(sus);
+}
+
+/* ------------------------------------------------------------ detective
+ * Tails you while a job runs. 200 m away for 20 s: lost. Within 8 m for 3 s while you
+ * carry evidence (corpse, bags out of the lake, blood): caught. */
+#define DX_DET_LOSE_DIST  200.0f
+#define DX_DET_LOSE_SECS  20.0f
+#define DX_DET_CATCH_DIST 8.0f
+#define DX_DET_CATCH_SECS 3.0f
+#define DX_DET_PEN        1000
+enum { DX_DET_TAIL, DX_DET_LOST, DX_DET_CAUGHT };
+typedef struct { float far_s, near_s; } dx_det;
+static inline int dx_det_step(dx_det *d, float dist, int evidence, float dt) {
+    if (dist > DX_DET_LOSE_DIST) {
+        d->near_s = 0;
+        d->far_s += dt;
+        return d->far_s >= DX_DET_LOSE_SECS ? DX_DET_LOST : DX_DET_TAIL;
+    }
+    d->far_s = 0;
+    if (dist < DX_DET_CATCH_DIST && evidence) {
+        d->near_s += dt;
+        return d->near_s >= DX_DET_CATCH_SECS ? DX_DET_CAUGHT : DX_DET_TAIL;
+    }
+    d->near_s = 0;
+    return DX_DET_TAIL;
+}
+
+/* ------------------------------------------------------------ blood
+ * Shred leaves blood at the kill spot, the first trunk load leaves blood in the trunk.
+ * Clean with the action key (4 s in range); left at the end of the job it costs. */
+#define DX_CLEAN_RANGE 2.5f
+#define DX_CLEAN_SECS  4
+#define DX_BLOOD_PEN   150
+
 #endif

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0-beta — unreleased
+
+### The Code, stalking, blood, detective
+- CASES tab: up to 3 case files on real peds (name, sin, reward, search circle on the map). Code rule: killing someone not on the board costs pay and suspicion.
+- Stalking: 20 s at 12-45 m unseen identifies the file's ped (GUILTY label, +$300).
+- Blood at the scene and in the trunk; clean it with J (4 s) or pay for it at the end of the job.
+- Suspicion 0-100 (saved): full means a detective (a recruited driver or walker) tails the next job. Lose him at 200 m for 20 s, or get caught with evidence.
+- K now picks the ped in the middle of the screen, then the nearest.
+- HUD rows File and Heat; world labels for the suspect, blood and the detective.
+
 ## 0.9.0-beta — 2026-12-13
 
 First public release.
@@ -19,6 +29,14 @@ First public release.
 - Random events (rain, rush client, special order, hot zone, quiet night).
 - DEXTER MARKET: gear, weapon upgrades and supplies (bribe, extra time, cleaner, insurance).
 - Records and a victim history (`mods\dexter_history.txt`).
+
+### The Code, stalking, blood, detective
+- CASES tab: up to 3 case files on real peds (name, sin, reward, search circle on the map). Code rule: killing someone not on the board costs pay and suspicion.
+- Stalking: 20 s at 12-45 m unseen identifies the file's ped (GUILTY label, +$300).
+- Blood at the scene and in the trunk; clean it with J (4 s) or pay for it at the end of the job.
+- Suspicion 0-100 (saved): full means a detective (a recruited driver or walker) tails the next job. Lose him at 200 m for 20 s, or get caught with evidence.
+- K now picks the ped in the middle of the screen, then the nearest.
+- HUD rows File and Heat; world labels for the suspect, blood and the detective.
 
 ### Interface
 - In-game menu (7 tabs) and HUD, drawn as an overlay.

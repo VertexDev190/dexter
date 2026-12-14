@@ -114,6 +114,8 @@ typedef struct {
     int cash, earned, best_pay, streak, best_streak, gear, bribes, insured, master;   /* [economy] */
     int double_contract, patrol_pct, event_pct;
     int weapon;   /* 0..DX_WEAPON_MAX */
+    int suspicion;              /* [economy] 0..100 */
+    int code_rule, detective;   /* [rules] */
 } dx_cfg;
 static dx_cfg g_cfg;
 
@@ -315,6 +317,9 @@ static void cfg_load(void) {
     c.insured = ini_i(L"economy", "insured", 0) != 0;
     c.master = ini_i(L"economy", "master_badge", 0) != 0;
     c.weapon = ini_i(L"economy", "weapon", 0);
+    c.suspicion = dx_sus_clamp(ini_i(L"economy", "suspicion", 0));
+    c.code_rule = ini_i(L"rules", "code_rule", 1);
+    c.detective = ini_i(L"rules", "detective", 1);
     if (c.weapon < 0 || c.weapon > DX_WEAPON_MAX) c.weapon = 0;
     c.double_contract = ini_i(L"rules", "double_contract", 1);
     c.patrol_pct = ini_i(L"rules", "patrol_chance", 25);
@@ -395,6 +400,9 @@ static void cfg_save(void) {
     ini_put(L"economy", L"insured", L"%d", c.insured);
     ini_put(L"economy", L"master_badge", L"%d", c.master);
     ini_put(L"economy", L"weapon", L"%d", c.weapon);
+    ini_put(L"economy", L"suspicion", L"%d", c.suspicion);
+    ini_put(L"rules", L"code_rule", L"%d", c.code_rule);
+    ini_put(L"rules", L"detective", L"%d", c.detective);
     ini_put(L"rules", L"double_contract", L"%d", c.double_contract);
     ini_put(L"rules", L"patrol_chance", L"%d", c.patrol_pct);
     ini_put(L"rules", L"event_chance", L"%d", c.event_pct);
@@ -602,6 +610,7 @@ static int install_hook(void) {
 
 /* ----------------------------------------------------------------- state */
 typedef struct { int kind; uint64_t at; uint64_t ent; dx_vec3 expect; int bag; } dx_probe;
+typedef struct { int on; uint64_t ent; uint32_t id; uint64_t vt; int sin, tier, male, known; char name[24]; dx_vec3 area, last; float stalk; } dx_case;
 enum { PROBE_NONE, PROBE_TELEPORT, PROBE_SEAT };
 
 static struct {
@@ -635,8 +644,19 @@ static struct {
     dx_probe probes[8];
     int prev_keys[DX_K_COUNT];
     uint64_t action_at;   /* tick of the last accepted action key */
+    /* the Code, stalking, blood, detective */
+    dx_case cases[DX_CASES]; int case_sel, stalk_st; float case_ped_dist; uint64_t board_at, spotted_cd;
+    int code_guilty, code_innocent, code_bonus;
+    int blood_spot, blood_trunk, blood_trunk_set, blood_old, cleaning, clean_left; dx_vec3 blood_pos; uint64_t blood_car;
+    int det_on, det_in_car, det_done; uint64_t det_ent, det_ped, det_g[2], det_task_at, det_retry_at; float det_dist; dx_det det;
     wchar_t hint[96];
 } S;
+static void code_judge(uint64_t victim);
+static int code_finish(int total, int late, int wit, int clean);
+static void det_release(const char *why);
+static void blood_reset(void);
+static int blood_here(void);
+static void update_camera(void);
 static void police_react(const char *why);
 static int has_gear(int g);
 static int level_now(void);
@@ -1169,6 +1189,9 @@ static void cycle_start(void) {
     S.cyc_stars = S.wanted_cur > 0 ? S.wanted_cur : 0;
     S.cyc_score = S.wanted_score > 0 ? S.wanted_score : 0;
     S.extra_min = 0;
+    S.code_guilty = S.code_innocent = S.code_bonus = 0;
+    S.blood_spot = S.blood_trunk = S.blood_trunk_set = S.blood_old = S.cleaning = 0;
+    S.det_done = 0;
     S.contracts_done = 0;
     S.contracts_need = (level_now() >= DX_LV_DOUBLE && g_cfg.double_contract) ? 2 : 1;
     S.event = DX_EV_NONE;
@@ -1288,10 +1311,12 @@ static void cycle_finish(void) {
     in.late = late; in.clean = clean; in.secs = (int)secs; in.witnesses = wit;
     in.silent_bonus = clean && lvl_old >= DX_LV_SILENT;
     in.streak = clean ? g_cfg.streak + 1 : 0;
+    if (S.code_innocent) in.streak = 0;   /* breaking the Code ends the clean streak */
     in.insured = g_cfg.insured;
     in.contracts = S.contracts_need;
     in.event = S.event;
     dx_pay p = dx_payout(&in);
+    p.total = code_finish(p.total, late, wit, clean);
     int cash0 = g_cfg.cash, badge = 0;
 
     EnterCriticalSection(&g_cfg_cs);
@@ -1375,6 +1400,9 @@ static void cycle_cancel(void) {
     S.contracts_need = S.contracts_done = 0;
     dlog("job CANCELLED (cycle was %s, %02u:%02u; cancelled total %d)", was_cycle ? "running" : "not started", secs / 60, secs % 60,
          g_cfg.stats.cancelled);
+    det_release("job cancelled");
+    blood_reset();
+    S.code_guilty = S.code_innocent = S.code_bonus = 0;
     toast(5, S(STR_T_CANCELLED));
 }
 
@@ -2050,6 +2078,11 @@ static void act_main(void) {
         b->ent = 0;   /* the hidden object is left behind; a new one is spawned on drop */
         break;
     case DX_DO_FROM_TRUNK: case DX_DO_TO_TRUNK: case DX_DO_TO_BOAT: {
+        if (d.what == DX_DO_TO_TRUNK && !S.blood_trunk_set && d.veh) {
+            S.blood_trunk_set = S.blood_trunk = 1;
+            S.blood_car = d.veh;
+            dlog("blood: trunk of 0x%llx is bloody now", (unsigned long long)d.veh);
+        }
         bag_move(d);
         int j = dx_second_bag(S.bags, d.what, d.bag, c.carry_cap);   /* speed gloves: both hands */
         if (j >= 0) {
@@ -2094,6 +2127,11 @@ static void act_main(void) {
 static void make_hint(void) {
     wchar_t kn[16];
     dx_key_name(g_cfg.keys[DX_K_ACTION], kn, 16);
+    if (S.cleaning) { dx_wfmt(S.hint, 96, S(STR_T_CLEANING), (S.clean_left + 29) / 30); return; }
+    {
+        int bk = blood_here();
+        if (bk) { dx_wfmt(S.hint, 96, S(bk == 1 ? STR_HN_CLEAN : STR_HN_CLEAN_TRUNK), kn); return; }
+    }
     if (dx_bags_active(S.bags) || (S.target && S.dead)) {
         dx_ictx c = build_ictx();
         dx_decision d = dx_interact(&c, S.bags, &S.chain);
@@ -2125,6 +2163,12 @@ static void make_hint(void) {
         return;
     }
     wchar_t kt[16];
+    if (!S.target && g_cfg.code_rule && S.case_sel >= 0 && S.cases[S.case_sel].on && !S.cases[S.case_sel].known && S.ppos_ok) {
+        float da = dx_dist(S.ppos, S.cases[S.case_sel].area);
+        if (da > DX_CASE_AREA) dx_wfmt(S.hint, 96, S(STR_HN_CASE_AREA), da);
+        else dx_wfmt(S.hint, 96, S(STR_HN_CASE_NEAR), (int)S.cases[S.case_sel].stalk, DX_STALK_SECS);
+        return;
+    }
     if (!S.target) { dx_key_name(g_cfg.keys[DX_K_TARGET], kt, 16); dx_wfmt(S.hint, 96, S(STR_HN_PICK_TARGET), kt); return; }
     wchar_t kv[16], kp[16];
     dx_key_name(g_cfg.keys[DX_K_VEHICLE], kv, 16);
@@ -2156,8 +2200,23 @@ static void act_target(void) {
     }
     dx_pool p;
     if (!open_pool(RVA_PED_POOL, &p, "ped")) return;
-    float d;
-    uint64_t e = dx_nearest(rd, &p, S.ppos, g_cfg.target_radius, S.player, NULL, NULL, &d);
+    float d = -1;
+    uint64_t e = 0;
+    update_camera();
+    if (S.cam_ok) {   /* the ped in the middle of the screen first, so you pick who you mean in a crowd */
+        float best = -1;
+        for (uint32_t i = 0; i < p.max; i++) {
+            uint64_t x;
+            dx_vec3 pos;
+            if (!dx_pool_get(rd, &p, i, &x) || x == S.player || !dx_ent_pos(rd, x, &pos)) continue;
+            float dd = dx_dist(pos, S.ppos);
+            if (dd > g_cfg.target_radius) continue;
+            float sc = dx_look_score(S.cam.pos, S.cam.fwd, dx_add(pos, dx_v3(0, 0, 0.5f)), g_cfg.target_radius + 12.0f, 0.985f);
+            if (sc > best) { best = sc; e = x; d = dd; }
+        }
+        if (e) dlog("target: picked by camera (look %.3f)", best);
+    }
+    if (!e) e = dx_nearest(rd, &p, S.ppos, g_cfg.target_radius, S.player, NULL, NULL, &d);
     if (!e) { dlog("target: no ped within %.0f m (pool max=%u)", g_cfg.target_radius, p.max); return; }
     clear_target("new target");
     S.target = e;
@@ -2244,7 +2303,11 @@ static void do_shred(void) {
     S.track_until = g_ticks + 600;
     S.scan_cursor = 0;
     S.corpse = 1;
+    if (S.blood_spot) S.blood_old++;   /* second target of a double contract: the first scene stays dirty */
     cycle_start();
+    code_judge(S.target);
+    S.blood_spot = 1;
+    S.blood_pos = c;
     police_react("shred");
     patrol_roll();
     clear_target("shredded");
@@ -2400,6 +2463,446 @@ static void market(int a) {
     }
 }
 
+/* ================================================== the Code, stalking, blood, detective
+ * Case files are real peds from the pool, shown as a name, a sin and a search circle.
+ * Trailing the file's ped at 12-45 m for DX_STALK_SECS marks it. Shred leaves blood at
+ * the scene, the first trunk load leaves blood in the trunk. Suspicion (ini) fills with
+ * sloppy work; full, a detective (an ambient driver or walker, re-tasked) tails the next job. */
+#define NH_IS_PED_HUMAN          0x566D8862467FF9E2ull   /* 2 -> BOOL */
+#define NH_IS_PED_A_PLAYER       0x73934974EDACB3CBull   /* 2 -> BOOL */
+#define NH_IS_PED_MALE           0x8B7745B99260A055ull   /* 2 -> BOOL */
+#define NH_GET_PED_IN_VEHICLE_SEAT 0x8F49AC9944BF22DDull /* 3: vehicle, seat -> Ped (2 cells) */
+#define NH_SET_BLOCKING_EVENTS   0x9268240B607556B2ull   /* 3: ped, bool */
+#define NH_TASK_VEHICLE_CHASE    0xFC9C4CACC3F7571Cull   /* 5: driver, target, int */
+#define NH_TASK_GO_TO_ENTITY     0x14F2E77D95F8EDBAull   /* 7: ped, target, duration, move blend, slow-down distance */
+#define NH_TASK_WANDER_STANDARD  0xD8B095E444631F88ull   /* 4: ped, heading, flags */
+#define NH_CLEAR_PED_TASKS       0xE9500D321E10C3EDull   /* 4: ped, bool, bool */
+
+static uint64_t fcell(float f) { uint64_t c = 0; memcpy(&c, &f, 4); return c; }
+
+/* BOOL native on a ped pointer; def when not callable */
+static int ped_bool(uint64_t hash, uint64_t e, int def) {
+    uint64_t g[2], r[4];
+    if (!ent_guid(e, g) || !nat_call(hash, g, 2, r)) return def;
+    return (int32_t)r[0] != 0;
+}
+
+/* first toast is shown now; a toast already on screen moves to the queue if it is free */
+static void toast_front(int seconds, const wchar_t *fmt, ...) {
+    if (S.toast_until > g_ticks && !S.toast2[0]) {
+        memcpy(S.toast2, S.toast, sizeof S.toast2);
+        S.toast2_s = (int)((S.toast_until - g_ticks) / 30) + 1;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(S.toast, 95, fmt, ap);
+    va_end(ap);
+    S.toast[95] = 0;
+    S.toast_until = g_ticks + (uint64_t)seconds * 30;
+}
+
+static void sus_add(int d, const char *why) {
+    EnterCriticalSection(&g_cfg_cs);
+    int before = g_cfg.suspicion;
+    g_cfg.suspicion = dx_sus_clamp(g_cfg.suspicion + d);
+    int after = g_cfg.suspicion;
+    LeaveCriticalSection(&g_cfg_cs);
+    if (after == before) return;
+    cfg_save();
+    dlog("suspicion %d -> %d (%s)", before, after, why);
+    if (after >= DX_SUS_MAX && before < DX_SUS_MAX) toast_next(6, S(STR_T_SUS_FULL));
+}
+
+/* ------------------------------------------------------------- case board */
+static int case_still_there(dx_case *c) {
+    uint32_t id = 0;
+    uint64_t vt = 0;
+    dx_vec3 p;
+    int rid = rd(c->ent + DX_ENT_ID, &id, 4), rvt = rd(c->ent, &vt, 8);
+    if (!rid || !rvt || !id || (id != c->id && vt != c->vt)) return 0;   /* like check_target: one of them may change on a warp */
+    if (!dx_ent_pos(rd, c->ent, &p) || dx_dist(p, c->last) > 90.0f) return 0;   /* 1 s apart: even a car does not jump 90 m */
+    c->id = id; c->vt = vt; c->last = p;
+    return 1;
+}
+
+static void case_drop(int i, const char *why) {
+    dx_case *c = &S.cases[i];
+    dlog("case %d (%s, %s) dropped: %s", i + 1, c->name, dx_sin_name[c->sin], why);
+    if (S.case_sel == i) {
+        S.case_sel = -1;
+        toast(5, S(STR_T_CASE_COLD), c->name);
+    }
+    c->on = 0;
+    S.board_at = g_ticks + 20 * 30;
+}
+
+static int case_owned(uint64_t e) {
+    for (int i = 0; i < DX_CASES; i++) if (S.cases[i].on && S.cases[i].ent == e) return i;
+    return -1;
+}
+
+/* one new file from the ped pool: a human, alive, not a player, 80-400 m away */
+static void case_fill(int slot) {
+    dx_pool p;
+    if (!open_pool(RVA_PED_POOL, &p, "ped")) return;
+    static uint64_t cand[128];
+    int n = 0;
+    for (uint32_t i = 0; i < p.max && n < 128; i++) {
+        uint64_t e;
+        dx_vec3 pos;
+        if (!dx_pool_get(rd, &p, i, &e) || e == S.player || e == S.target || case_owned(e) >= 0) continue;
+        if (S.det_on && e == S.det_ped) continue;
+        if (!dx_ent_pos(rd, e, &pos)) continue;
+        float d = dx_dist(pos, S.ppos);
+        if (d < DX_CASE_MIN_DIST || d > DX_CASE_MAX_DIST) continue;
+        cand[n++] = e;
+    }
+    for (int tries = 0; tries < 6 && n > 0; tries++) {
+        int k = (int)(rnd() % (uint32_t)n);
+        uint64_t e = cand[k];
+        cand[k] = cand[--n];
+        if (ped_bool(NH_IS_PED_HUMAN, e, 0) != 1 || ped_bool(NH_IS_PED_A_PLAYER, e, 1) != 0 || !ped_alive(rd, e, NULL)) continue;
+        dx_case *c = &S.cases[slot];
+        memset(c, 0, sizeof *c);
+        c->ent = e;
+        rd(e + DX_ENT_ID, &c->id, 4);
+        rd(e, &c->vt, 8);
+        dx_ent_pos(rd, e, &c->last);
+        c->male = ped_bool(NH_IS_PED_MALE, e, 1);
+        c->sin = (int)(rnd() % DX_SIN_COUNT);
+        c->tier = dx_sin_tier[c->sin];
+        dx_case_name(rnd(), c->male, c->name, sizeof c->name);
+        c->area = dx_case_area(c->last, (float)(rnd() % 1000) / 1000.0f, (float)(rnd() % 1000) / 1000.0f, DX_CASE_AREA * 0.6f);
+        c->on = 1;
+        dlog("case %d: %s, %s (tier %d, $%d), ped 0x%llx id %u at (%.1f %.1f %.1f) %.0f m away, area (%.1f %.1f) r %.0f", slot + 1,
+             c->name, dx_sin_name[c->sin], c->tier, dx_case_pay[c->tier], (unsigned long long)e, c->id, c->last.x, c->last.y, c->last.z,
+             dx_dist(c->last, S.ppos), c->area.x, c->area.y, DX_CASE_AREA);
+        return;
+    }
+    S.board_at = g_ticks + 10 * 30;
+    static uint64_t logged;
+    if (!logged || g_ticks - logged > 1800) {
+        dlog("case board: no ped fits (human, alive, %.0f-%.0f m) - retry in 10 s", DX_CASE_MIN_DIST, DX_CASE_MAX_DIST);
+        logged = g_ticks;
+    }
+}
+
+static void board_update(void) {
+    if (!g_cfg.code_rule || !natives() || !g_nat_ready || !S.ppos_ok || g_ticks % 30) return;
+    for (int i = 0; i < DX_CASES; i++) {
+        dx_case *c = &S.cases[i];
+        if (!c->on || c->ent == S.target) continue;   /* the target is watched by check_target */
+        if (!case_still_there(c)) case_drop(i, "entity gone / slot reused");
+        else if (!ped_alive(rd, c->ent, NULL)) case_drop(i, "died (not by you)");
+    }
+    if (g_ticks < S.board_at) return;
+    for (int i = 0; i < DX_CASES; i++)
+        if (!S.cases[i].on) { case_fill(i); S.board_at = g_ticks + 2 * 30; return; }   /* one per 2 s */
+}
+
+static void case_select(int i) {
+    if (i < 0 || i >= DX_CASES || !S.cases[i].on) return;
+    if (S.case_sel == i) {
+        S.case_sel = -1;
+        dlog("case %d: tracking stopped", i + 1);
+        toast(3, S(STR_T_CASE_UNSEL));
+        return;
+    }
+    S.case_sel = i;
+    S.stalk_st = DX_ST_FAR;
+    dlog("case %d: tracking %s (%s), area (%.1f %.1f) %.0f m away", i + 1, S.cases[i].name, dx_sin_name[S.cases[i].sin],
+         S.cases[i].area.x, S.cases[i].area.y, S.ppos_ok ? dx_dist(S.ppos, S.cases[i].area) : -1.0f);
+    set_marker(RVA_WP_ACTIVE, RVA_WP_POS, S.cases[i].area, "waypoint(case)");
+    toast(5, S(STR_T_CASE_SEL), S.cases[i].name);
+}
+
+/* stalking the tracked file's ped, every 6 ticks (0.2 s) */
+static void stalk_update(void) {
+    int i = S.case_sel;
+    S.case_ped_dist = -1;
+    if (i < 0 || !S.cases[i].on || !S.ppos_ok || g_ticks % 6) return;
+    dx_case *c = &S.cases[i];
+    dx_vec3 pos, f;
+    if (!dx_ent_pos(rd, c->ent, &pos)) return;
+    S.case_ped_dist = dx_dist(pos, S.ppos);
+    if (c->known) return;
+    int facing = ent_fwd(c->ent, &f) && dx_facing(pos, f, S.ppos, DX_STALK_DOT);
+    int st = dx_stalk_state(S.case_ped_dist, facing);
+    if (st != S.stalk_st) dlog("stalk %s: %s at %.1f m (trail %.1f s)", c->name, st == DX_ST_FAR ? "far" : st == DX_ST_CLOSE ? "too close" :
+                                st == DX_ST_TRAIL ? "trailing" : "SPOTTED", S.case_ped_dist, c->stalk);
+    S.stalk_st = st;
+    if (st == DX_ST_TRAIL) {
+        c->stalk += 0.2f;
+        if (c->stalk >= DX_STALK_SECS) {
+            c->known = 1;
+            dlog("case %d IDENTIFIED: %s is ped 0x%llx (%.1f m)", i + 1, c->name, (unsigned long long)c->ent, S.case_ped_dist);
+            toast_front(6, S(STR_T_KNOWN), c->name);
+        }
+    } else if (st == DX_ST_SPOTTED && g_ticks >= S.spotted_cd) {
+        c->stalk = c->stalk > DX_STALK_LOSS ? c->stalk - DX_STALK_LOSS : 0;
+        S.spotted_cd = g_ticks + 10 * 30;
+        sus_add(DX_SUS_SPOTTED, "spotted while stalking");
+        toast(4, S(STR_T_SPOTTED), (int)DX_STALK_LOSS, DX_SUS_SPOTTED);
+    }
+}
+
+/* shred: was the victim on the board? */
+static void code_judge(uint64_t victim) {
+    if (!g_cfg.code_rule) return;
+    int i = case_owned(victim);
+    if (i >= 0) {
+        dx_case *c = &S.cases[i];
+        int pay = dx_case_pay[c->tier] + (c->known ? DX_STALK_BONUS : 0);
+        S.code_guilty++;
+        S.code_bonus += pay;
+        dlog("CODE: guilty - case %d %s (%s, tier %d) closed, bonus %d (stalked %d)", i + 1, c->name, dx_sin_name[c->sin], c->tier, pay,
+             c->known);
+        toast_front(7, S(STR_T_GUILTY), c->name, pay);
+        c->on = 0;
+        if (S.case_sel == i) S.case_sel = -1;
+        S.board_at = g_ticks + 20 * 30;
+        return;
+    }
+    int open = 0;
+    for (int k = 0; k < DX_CASES; k++) open += S.cases[k].on;
+    if (!open) { dlog("CODE: board empty - victim not judged"); return; }
+    S.code_innocent++;
+    dlog("CODE BROKEN: victim 0x%llx was not on the board (innocents this job %d)", (unsigned long long)victim, S.code_innocent);
+    toast_front(7, S(STR_T_INNOCENT), DX_INNOCENT_PEN, DX_SUS_INNOCENT);
+}
+
+/* ------------------------------------------------------------------ blood */
+static int veh_rear(uint64_t v, dx_vec3 *rear, dx_vec3 *vpos, dx_vec3 *vfwd) {
+    if (!v || !dx_ent_pos(rd, v, vpos) || !ent_fwd(v, vfwd)) return 0;
+    *rear = dx_sub(*vpos, dx_scale(dx_norm(*vfwd), 2.6f));
+    return 1;
+}
+
+/* which blood the action key cleans now: 1 scene, 2 trunk, 0 none */
+static int blood_here(void) {
+    if (!S.ppos_ok || dx_bag_first(S.bags, DX_BAG_ELDE) >= 0) return 0;
+    if (S.blood_spot && dx_dist(S.ppos, S.blood_pos) < DX_CLEAN_RANGE) {
+        for (int i = 0; i < DX_BAGS; i++)
+            if (S.bags[i].state == DX_BAG_YERDE && dx_dist(S.bags[i].pos, S.blood_pos) < 3.0f) return 0;   /* bags first */
+        if (S.target && S.dead) return 0;
+        return 1;
+    }
+    dx_vec3 rear, vp, vf;
+    if (S.blood_trunk && !dx_bags_count(S.bags, DX_BAG_ARACTA) && veh_rear(S.blood_car, &rear, &vp, &vf) &&
+        dx_is_behind(S.ppos, vp, vf, DX_TRUNK_RANGE))
+        return 2;
+    return 0;
+}
+
+static void blood_reset(void) {
+    S.blood_spot = S.blood_trunk = S.blood_trunk_set = 0;
+    S.blood_car = 0;
+    S.cleaning = 0;
+}
+
+static int clean_try(void) {
+    if (S.cleaning) return 1;   /* already busy: the key does nothing else */
+    int k = blood_here();
+    if (!k) return 0;
+    S.cleaning = k;
+    S.clean_left = DX_CLEAN_SECS * 30;
+    dlog("cleaning %s started (%d s)", k == 1 ? "scene" : "trunk", DX_CLEAN_SECS);
+    return 1;
+}
+
+static void clean_update(void) {
+    if (!S.cleaning) return;
+    if (blood_here() != S.cleaning) {
+        dlog("cleaning %s interrupted", S.cleaning == 1 ? "scene" : "trunk");
+        S.cleaning = 0;
+        toast(3, S(STR_T_CLEAN_ABORT));
+        return;
+    }
+    if (--S.clean_left > 0) return;
+    dlog("cleaning %s done", S.cleaning == 1 ? "scene" : "trunk");
+    if (S.cleaning == 1) S.blood_spot = 0; else S.blood_trunk = 0;
+    S.cleaning = 0;
+    toast(3, S(STR_T_CLEANED));
+}
+
+/* -------------------------------------------------------------- detective */
+static void det_task(void) {
+    uint64_t pl[2], r[4];
+    if (!nat_player(pl)) return;
+    if (S.det_in_car) {
+        uint64_t a[5] = { S.det_g[0], S.det_g[1], pl[0], pl[1], 0 };
+        nat_call(NH_TASK_VEHICLE_CHASE, a, 5, r);
+    } else {
+        uint64_t a[7] = { S.det_g[0], S.det_g[1], pl[0], pl[1], (uint64_t)(uint32_t)-1, fcell(2.0f), fcell(4.0f) };
+        nat_call(NH_TASK_GO_TO_ENTITY, a, 7, r);
+    }
+    S.det_task_at = g_ticks + 10 * 30;
+}
+
+static void det_release(const char *why) {
+    if (!S.det_on) return;
+    uint64_t r[4];
+    uint64_t c[4] = { S.det_g[0], S.det_g[1], 0, 0 };
+    nat_call(NH_CLEAR_PED_TASKS, c, 4, r);
+    uint64_t b[3] = { S.det_g[0], S.det_g[1], 0 };
+    nat_call(NH_SET_BLOCKING_EVENTS, b, 3, r);
+    if (!S.det_in_car) {
+        uint64_t w[4] = { S.det_g[0], S.det_g[1], fcell(0.0f), 0 };
+        nat_call(NH_TASK_WANDER_STANDARD, w, 4, r);
+    }
+    dlog("detective released (%s)", why);
+    S.det_on = 0;
+    S.det_ent = S.det_ped = 0;
+}
+
+/* an ambient driver (50-200 m) first, else a walker (40-150 m) */
+static int det_recruit(void) {
+    uint64_t r[4], pl[2];
+    if (!nat_player(pl)) return 0;
+    dx_pool p;
+    if (open_pool(RVA_VEH_POOL, &p, "vehicle")) {
+        for (uint32_t i = 0; i < p.max; i++) {
+            uint64_t v, vg[2];
+            dx_vec3 pos;
+            if (!dx_pool_get(rd, &p, i, &v) || v == S.cur_veh || v == S.chain.car || v == S.chain.boat) continue;
+            if (!dx_ent_pos(rd, v, &pos) || dx_vehicle_is_boat(rd, v)) continue;
+            float d = dx_dist(pos, S.ppos);
+            if (d < 50.0f || d > 200.0f || !ent_guid(v, vg)) continue;
+            uint64_t a[3] = { vg[0], vg[1], (uint64_t)(uint32_t)-1 };
+            if (!nat_call(NH_GET_PED_IN_VEHICLE_SEAT, a, 3, r) || (!r[0] && !r[1])) continue;
+            uint64_t dg[2] = { r[0], r[1] }, r2[4];
+            if (!nat_call(NH_IS_PED_A_PLAYER, dg, 2, r2) || (int32_t)r2[0] != 0) continue;
+            S.det_g[0] = dg[0]; S.det_g[1] = dg[1];
+            S.det_ent = v; S.det_ped = 0; S.det_in_car = 1;
+            dlog("detective: driver of vehicle 0x%llx at %.0f m (guid %llx:%llx)", (unsigned long long)v, d, (unsigned long long)dg[0],
+                 (unsigned long long)dg[1]);
+            return 1;
+        }
+    }
+    if (open_pool(RVA_PED_POOL, &p, "ped")) {
+        for (uint32_t i = 0; i < p.max; i++) {
+            uint64_t e;
+            dx_vec3 pos;
+            if (!dx_pool_get(rd, &p, i, &e) || e == S.player || e == S.target || case_owned(e) >= 0) continue;
+            if (!dx_ent_pos(rd, e, &pos)) continue;
+            float d = dx_dist(pos, S.ppos);
+            if (d < 40.0f || d > 150.0f) continue;
+            if (ped_bool(NH_IS_PED_HUMAN, e, 0) != 1 || ped_bool(NH_IS_PED_A_PLAYER, e, 1) != 0 || !ped_alive(rd, e, NULL)) continue;
+            if (!ent_guid(e, S.det_g)) continue;
+            S.det_ent = S.det_ped = e; S.det_in_car = 0;
+            dlog("detective: walker ped 0x%llx at %.0f m", (unsigned long long)e, d);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void det_start(void) {
+    if (!det_recruit()) {
+        S.det_retry_at = g_ticks + 20 * 30;
+        dlog("detective: nobody to recruit (driver 50-200 m or walker 40-150 m) - retry in 20 s");
+        return;
+    }
+    uint64_t r[4];
+    uint64_t m[4] = { S.det_g[0], S.det_g[1], 1, 1 };
+    nat_call(NH_SET_ENTITY_AS_MISSION_ENTITY, m, 4, r);
+    uint64_t b[3] = { S.det_g[0], S.det_g[1], 1 };
+    nat_call(NH_SET_BLOCKING_EVENTS, b, 3, r);
+    S.det_on = 1;
+    S.det_dist = 999;
+    memset(&S.det, 0, sizeof S.det);
+    det_task();
+    dlog("DETECTIVE on the job (suspicion %d, %s)", g_cfg.suspicion, S.det_in_car ? "in a car" : "on foot");
+    toast_front(7, S(STR_T_DET_START));
+}
+
+static int evidence_on_you(void) {
+    if (S.target && S.dead) return 1;
+    if (S.blood_spot || S.blood_trunk) return 1;
+    for (int i = 0; i < DX_BAGS; i++)
+        if (S.bags[i].state != DX_BAG_NONE && S.bags[i].state != DX_BAG_GOLDE) return 1;
+    return 0;
+}
+
+static void det_update(void) {
+    if (!S.det_on) {
+        if (g_cfg.detective && S.cyc_on && !S.det_done && g_cfg.suspicion >= DX_SUS_MAX && natives() && g_nat_ready && S.ppos_ok &&
+            g_ticks >= S.det_retry_at && g_ticks % 30 == 0)
+            det_start();
+        return;
+    }
+    if (g_ticks % 6) return;
+    dx_vec3 pos;
+    uint32_t id = 0;
+    if (!dx_ent_pos(rd, S.det_ent, &pos) || !rd(S.det_ent + DX_ENT_ID, &id, 4) || !id) {
+        dlog("detective: entity gone");
+        det_release("gone");
+        S.det_done = 1;
+        toast(4, S(STR_T_DET_GONE));
+        return;
+    }
+    if (S.det_ped && !ped_alive(rd, S.det_ped, NULL)) {
+        dlog("detective KILLED by someone - police called");
+        det_release("killed");
+        S.det_done = 1;
+        wanted_set(g_cfg.wanted_max > 0 ? g_cfg.wanted_max : 3);
+        toast(4, S(STR_T_DET_GONE));
+        return;
+    }
+    S.det_dist = S.ppos_ok ? dx_dist(pos, S.ppos) : 999;
+    if (g_ticks >= S.det_task_at) det_task();
+    int ev = evidence_on_you();
+    int r = dx_det_step(&S.det, S.det_dist, ev, 0.2f);
+    if (r == DX_DET_LOST) {
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.suspicion = DX_SUS_LOST;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("detective LOST (%.0f m for %.0f s) -> suspicion %d", S.det_dist, DX_DET_LOSE_SECS, DX_SUS_LOST);
+        det_release("lost");
+        S.det_done = 1;
+        toast_front(5, S(STR_T_DET_LOST), DX_SUS_LOST);
+    } else if (r == DX_DET_CAUGHT) {
+        int cash0 = g_cfg.cash;
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.cash -= DX_DET_PEN;
+        if (g_cfg.cash < 0) g_cfg.cash = 0;
+        g_cfg.suspicion = DX_SUS_CAUGHT;
+        g_cfg.streak = 0;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        S.cyc_late = 1;   /* the job does not count */
+        int how = wanted_set(g_cfg.wanted_max > 0 ? g_cfg.wanted_max : 3);
+        dlog("detective CAUGHT you with evidence (%.1f m) -> job burned, cash %d -> %d, suspicion %d, wanted via %d", S.det_dist, cash0,
+             g_cfg.cash, DX_SUS_CAUGHT, how);
+        det_release("caught");
+        S.det_done = 1;
+        toast_front(7, S(STR_T_DET_CAUGHT), DX_DET_PEN);
+    }
+}
+
+/* end of a job: what the Code, blood and suspicion change; returns the new pay */
+static int code_finish(int total, int late, int wit, int clean) {
+    int blood = S.blood_spot + S.blood_trunk;
+    int bonus = late ? 0 : S.code_bonus;
+    int t = g_cfg.code_rule ? dx_code_pay(total, S.code_innocent, bonus) : total;
+    t -= blood * DX_BLOOD_PEN;
+    int sus0 = g_cfg.suspicion;
+    EnterCriticalSection(&g_cfg_cs);
+    g_cfg.suspicion = dx_sus_job(g_cfg.suspicion, wit, late, S.code_innocent, blood, clean && !S.code_innocent && !blood);
+    if (S.code_innocent) g_cfg.streak = 0;
+    LeaveCriticalSection(&g_cfg_cs);
+    dlog("CODE: guilty %d innocent %d bonus %d, blood left %d (scene %d trunk %d) -> pay %d -> %d, suspicion %d -> %d", S.code_guilty,
+         S.code_innocent, bonus, blood, S.blood_spot, S.blood_trunk, total, t, sus0, g_cfg.suspicion);
+    if (blood) toast_next(6, S(STR_T_BLOOD_LEFT), blood * DX_BLOOD_PEN, blood * DX_SUS_BLOOD);
+    if (g_cfg.suspicion >= DX_SUS_MAX && sus0 < DX_SUS_MAX && !blood) toast_next(6, S(STR_T_SUS_FULL));
+    det_release("job over");
+    S.det_done = 0;
+    blood_reset();
+    S.code_guilty = S.code_innocent = S.code_bonus = 0;
+    return t;
+}
+
 static void run_action(int a) {
     if (a >= DX_A_BUY_GEAR && a <= DX_A_BUY_WEAPON) { market(a); return; }
     switch (a) {
@@ -2408,7 +2911,8 @@ static void run_action(int a) {
     case DX_A_TELEPORT: act_teleport(); break;
     case DX_A_ROOM_SET: act_room_set(); break;
     case DX_A_ROOM_GPS: act_room_gps(); break;
-    case DX_A_ACTION: act_main(); break;
+    case DX_A_ACTION: if (!clean_try()) act_main(); break;
+    case DX_A_CASE_0: case DX_A_CASE_0 + 1: case DX_A_CASE_0 + 2: case_select(a - DX_A_CASE_0); break;
     case DX_A_CLONE_BAG: clone_bag_model(); break;
     case DX_A_CANCEL: cycle_cancel(); break;
     case DX_A_SKIP_NIGHT: skip_to_night(); break;
@@ -2560,6 +3064,34 @@ static void publish(void) {
         s.label_on = 1;
         s.label_pos = dx_add(S.corpse_pos, dx_v3(0, 0, 1.0f));
     }
+    s.code_rule = g_cfg.code_rule; s.suspicion = g_cfg.suspicion; s.case_sel = S.case_sel; s.stalk_st = S.stalk_st;
+    s.det_on = S.det_on; s.det_dist = S.det_dist; s.det_far_s = S.det.far_s; s.case_ped_dist = S.case_ped_dist;
+    s.blood = (S.blood_spot ? 1 : 0) | (S.blood_trunk ? 2 : 0);
+    s.cleaning = S.cleaning ? (S.clean_left + 29) / 30 : 0;
+    for (int i = 0; i < DX_CASES; i++) {
+        const dx_case *c = &S.cases[i];
+        s.cases[i].on = c->on; s.cases[i].sin = c->sin; s.cases[i].tier = c->tier; s.cases[i].known = c->known;
+        s.cases[i].stalk = c->stalk;
+        s.cases[i].dist = S.ppos_ok ? dx_dist(S.ppos, c->area) : 0;
+        memcpy(s.cases[i].name, c->name, sizeof s.cases[i].name);
+    }
+    if (S.cam_ok && S.ppos_ok) {   /* world labels: marked suspect, blood, detective */
+        dx_vec3 p, vp, vf;
+        int k = S.case_sel;
+        if (k >= 0 && S.cases[k].on && S.cases[k].known && S.case_ped_dist >= 0 && S.case_ped_dist < 80 &&
+            dx_ent_pos(rd, S.cases[k].ent, &p) && s.lab_n < 4) {
+            s.labs[s.lab_n].kind = DX_LB_GUILTY; s.labs[s.lab_n++].pos = dx_add(p, dx_v3(0, 0, 1.2f));
+        }
+        if (S.blood_spot && dx_dist(S.ppos, S.blood_pos) < 40 && s.lab_n < 4) {
+            s.labs[s.lab_n].kind = DX_LB_BLOOD; s.labs[s.lab_n++].pos = dx_add(S.blood_pos, dx_v3(0, 0, 0.3f));
+        }
+        if (S.blood_trunk && veh_rear(S.blood_car, &p, &vp, &vf) && dx_dist(S.ppos, p) < 40 && s.lab_n < 4) {
+            s.labs[s.lab_n].kind = DX_LB_TRUNK; s.labs[s.lab_n++].pos = dx_add(p, dx_v3(0, 0, 0.9f));
+        }
+        if (S.det_on && S.det_dist < 60 && dx_ent_pos(rd, S.det_ent, &p) && s.lab_n < 4) {
+            s.labs[s.lab_n].kind = DX_LB_DET; s.labs[s.lab_n++].pos = dx_add(p, dx_v3(0, 0, 1.8f));
+        }
+    }
     s.cam_ok = S.cam_ok;
     s.cam = S.cam;
     s.menu_scale = g_cfg.menu_scale;
@@ -2632,7 +3164,11 @@ static void tick(void) {
         patrol_update();
         bribe_update();
         flee_update();
-        if (g_cfg.hud_on || g_menu_open) update_camera();
+        board_update();
+        stalk_update();
+        clean_update();
+        det_update();
+        if (g_cfg.hud_on || g_menu_open || S.case_sel >= 0 || S.blood_spot || S.blood_trunk || S.det_on) update_camera();
         run_probes();
     }
 
@@ -2696,6 +3232,14 @@ static void menu_activate(int action) {
         LeaveCriticalSection(&g_cfg_cs);
         cfg_save();
         dlog("setting changed: night_only=%d time_limit_min=%d police_on=%d", g_cfg.night_only, g_cfg.time_limit_min, g_cfg.police_on);
+        return;
+    }
+    if (action == DX_A_SET_CODE) {
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.code_rule = !g_cfg.code_rule;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("setting changed: code_rule=%d", g_cfg.code_rule);
         return;
     }
     if (action == DX_A_SET_LANG) {
@@ -2897,6 +3441,19 @@ static DWORD WINAPI overlay_thread(LPVOID unused) {
                 dx_draw_label(mdc, (int)sx, (int)sy, t, sc, &fonts);
             }
         }
+        for (int i = 0; i < s.lab_n && s.cam_ok; i++) {
+            float sx, sy;
+            if (!dx_project(&s.cam, (float)W, (float)H, s.labs[i].pos, &sx, &sy)) continue;
+            wchar_t kn[16], t[48];
+            dx_key_name(s.keys[DX_K_ACTION], kn, 16);
+            switch (s.labs[i].kind) {
+            case DX_LB_GUILTY: dx_wfmt(t, 48, L"%ls", S(STR_LB_GUILTY)); break;
+            case DX_LB_BLOOD: dx_wfmt(t, 48, S(STR_LB_BLOOD), kn); break;
+            case DX_LB_TRUNK: dx_wfmt(t, 48, S(STR_LB_TRUNK), kn); break;
+            default: dx_wfmt(t, 48, L"%ls", S(STR_LB_DET)); break;
+            }
+            dx_draw_label(mdc, (int)sx, (int)sy, t, sc, &fonts);
+        }
         HDC wdc = GetDC(g_ov);
         BitBlt(wdc, 0, 0, W, H, mdc, 0, 0, SRCCOPY);
         ReleaseDC(g_ov, wdc);
@@ -2919,6 +3476,7 @@ static DWORD WINAPI fallback_thread(LPVOID unused) {
 static DWORD WINAPI init_thread(LPVOID unused) {
     (void)unused;
     cfg_load();
+    S.case_sel = -1;
     if (GetFileAttributesW(g_ini) == INVALID_FILE_ATTRIBUTES) dlog("ini not found, writing defaults");
     dx_lang_set(g_cfg.lang);
     if (g_lang_auto)

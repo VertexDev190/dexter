@@ -21,11 +21,12 @@ enum {
     DX_A_SET_POLICE, DX_A_CLOCK_SCAN, DX_A_CLOCK_0 /* .. +5 */,
     DX_A_CLK_H = DX_A_CLOCK_0 + 6, DX_A_CLK_M, DX_A_CANCEL, DX_A_SKIP_NIGHT,
     DX_A_BUY_GEAR /* .. +3 */, DX_A_BRIBE_BUY = DX_A_BUY_GEAR + 4, DX_A_BRIBE_USE, DX_A_BUY_TIME, DX_A_BUY_CLEANER, DX_A_BUY_INSURE,
-    DX_A_BUY_WEAPON, DX_A_SET_LANG
+    DX_A_BUY_WEAPON, DX_A_SET_LANG, DX_A_CASE_0 /* .. +2 */, DX_A_SET_CODE = DX_A_CASE_0 + DX_CASES
 };
 
 enum { DX_NATIVE_SEARCH, DX_NATIVE_HOOKED, DX_NATIVE_READONLY };
 enum { DX_CORPSE_NONE, DX_CORPSE_ALIVE, DX_CORPSE_DEAD, DX_CORPSE_BAGGED };
+enum { DX_LB_GUILTY, DX_LB_BLOOD, DX_LB_TRUNK, DX_LB_DET };   /* world labels besides SHRED */
 
 typedef struct {
     int native_state;
@@ -60,6 +61,11 @@ typedef struct {
     int level, lvl_need, cash, earned, best_pay, streak, best_streak, gear, bribes, insured, master, last_pay;
     int event, contracts_need, contracts_done, extra_min, double_contract, patrol_pct, event_pct, patrol_left;
     int weapon, flee_left;
+    /* the Code, stalking, blood, detective */
+    int code_rule, suspicion, case_sel, stalk_st, det_on, blood, cleaning;   /* blood: bit0 scene, bit1 trunk; cleaning: s left */
+    float case_ped_dist, det_dist, det_far_s;
+    struct { int on, sin, tier, known; float stalk, dist; char name[24]; } cases[DX_CASES];   /* dist: to the area centre */
+    int lab_n; struct { int kind; dx_vec3 pos; } labs[4];
     int keys[DX_K_COUNT];
 } dx_snap;
 
@@ -69,9 +75,9 @@ enum { DX_ROW_SECTION, DX_ROW_VALUE, DX_ROW_ACTION };
 /* clip: the value is long by nature (hint, history line) and is cut, not measured for the width */
 typedef struct { int kind; int action; int clip; wchar_t label[48]; wchar_t value[64]; } dx_row;
 
-#define DX_TABS 7
+#define DX_TABS 8
 #define DX_MAX_ROWS 40
-static const int dx_tab_ids[DX_TABS] = { STR_TAB_STATUS, STR_TAB_TARGET, STR_TAB_CARRY, STR_TAB_LEVEL, STR_TAB_MARKET,
+static const int dx_tab_ids[DX_TABS] = { STR_TAB_STATUS, STR_TAB_TARGET, STR_TAB_CASES, STR_TAB_CARRY, STR_TAB_LEVEL, STR_TAB_MARKET,
                                          STR_TAB_HISTORY, STR_TAB_SETTINGS };
 
 /* ----------------------------------------------------------- strings */
@@ -155,6 +161,11 @@ static const wchar_t *dx_gear_desc(int g) {
 static const wchar_t *dx_weapon_text(int w) {
     static const int id[DX_WEAPON_MAX + 1] = { STR_NONE, STR_WPN_KNIFE, STR_WPN_PISTOL, STR_WPN_RIFLE };
     return w >= 0 && w <= DX_WEAPON_MAX ? S(id[w]) : L"?";
+}
+
+static const wchar_t *dx_stalk_text(int st) {
+    static const int id[4] = { STR_ST_FAR, STR_ST_CLOSE, STR_ST_TRAIL, STR_ST_SPOTTED };
+    return S(id[st & 3]);
 }
 
 static const wchar_t *dx_weapon_short(int w) {
@@ -304,7 +315,50 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
         dx_act(r, &n, s, DX_A_TELEPORT, S(STR_A_TELEPORT));
         dx_act(r, &n, s, DX_A_ACTION, S(STR_A_SHRED));
         break;
-    case 2:
+    case 2: {
+        DX_SEC(STR_SEC_CODE);
+        x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_SET_CODE, S(STR_L_CODE_RULE));
+        dx_wfmt(x->value, 64, L"%ls", dx_onoff(s->code_rule));
+        x = DX_VAL(STR_L_SUSPICION);
+        dx_wfmt(x->value, 64, L"%d / %d", s->suspicion, DX_SUS_MAX);
+        x = DX_VAL(STR_L_DETECTIVE);
+        if (s->det_on) dx_wfmt(x->value, 64, L"%ls · %.0f m", S(STR_V_DET_ON), s->det_dist);
+        else dx_wfmt(x->value, 64, L"%ls", S(STR_NONE));
+        x = DX_VAL(STR_L_BLOOD);
+        dx_wfmt(x->value, 64, L"%ls", s->blood == 3 ? S(STR_V_BLOOD_BOTH) : s->blood == 2 ? S(STR_V_BLOOD_TRUNK)
+                                     : s->blood == 1 ? S(STR_V_BLOOD_SPOT) : S(STR_V_BLOOD_NONE));
+        DX_SEC(STR_SEC_CASES);
+        if (!s->code_rule) { DX_VAL(STR_V_CODE_OFF); break; }
+        static const int sin_id[DX_SIN_COUNT] = { STR_SIN_0, STR_SIN_1, STR_SIN_2, STR_SIN_3, STR_SIN_4, STR_SIN_5 };
+        for (int i = 0; i < DX_CASES; i++) {
+            wchar_t l[48];
+            if (!s->cases[i].on) {
+                dx_wfmt(l, 48, S(STR_L_CASE_EMPTY), i + 1);
+                x = dx_row_add(r, &n, DX_ROW_VALUE, 0, l);
+                dx_wfmt(x->value, 64, L"%ls", S(STR_V_CASE_EMPTY));
+                continue;
+            }
+            int sn = s->cases[i].sin >= 0 && s->cases[i].sin < DX_SIN_COUNT ? s->cases[i].sin : 0;
+            dx_wfmt(l, 48, L"%hs · %ls", s->cases[i].name, S(sin_id[sn]));
+            x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_CASE_0 + i, l);
+            if (i == s->case_sel) dx_wfmt(x->value, 64, S(STR_V_CASE_SEL), s->cases[i].dist);
+            else dx_wfmt(x->value, 64, S(STR_V_CASE), dx_case_pay[s->cases[i].tier & 3], s->cases[i].dist);
+        }
+        if (s->case_sel >= 0 && s->case_sel < DX_CASES && s->cases[s->case_sel].on) {
+            const int k = s->case_sel;
+            DX_SEC(STR_SEC_TRACK);
+            x = DX_VAL(STR_L_TRAIL);
+            if (s->cases[k].known) dx_wfmt(x->value, 64, L"%ls", S(STR_V_KNOWN));
+            else dx_wfmt(x->value, 64, S(STR_V_TRAIL), (int)s->cases[k].stalk, DX_STALK_SECS);
+            x = DX_VAL(STR_L_STALK_STATE);
+            if (s->cases[k].known) dx_wfmt(x->value, 64, L"%.0f m", s->case_ped_dist);
+            else dx_wfmt(x->value, 64, L"%ls", dx_stalk_text(s->stalk_st));
+            x = DX_VAL(STR_L_AREA);
+            dx_wfmt(x->value, 64, L"%.0f m", s->cases[k].dist);
+        }
+        break;
+    }
+    case 3:
         DX_SEC(STR_SEC_BAGS);
         x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_CANCEL, S(STR_A_CANCEL));
         dx_wfmt(x->value, 64, L"%ls", s->cancel_armed ? S(STR_V_CANCEL_ARMED) : S(STR_ENTER_TWICE));
@@ -329,7 +383,7 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
         dx_wfmt(x->value, 64, L"%ls", s->bag_model);
         dx_act(r, &n, s, DX_A_CLONE_BAG, S(STR_A_CLONE_BAG));
         break;
-    case 3: {
+    case 4: {
         DX_SEC(STR_SEC_LEVEL);
         x = DX_VAL(STR_L_LEVEL);
         {
@@ -379,7 +433,7 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
         else dx_wfmt(x->value, 64, L"-");
         break;
     }
-    case 4:
+    case 5:
         DX_SEC(STR_SEC_MARKET);
         x = DX_VAL(STR_L_CASH);
         dx_wfmt(x->value, 64, L"$%d", s->cash);
@@ -425,7 +479,7 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
         if (s->insured) dx_wfmt(x->value, 64, L"%ls", S(STR_ACTIVE));
         else dx_wfmt(x->value, 64, L"$%d", DX_PRICE_INSURE);
         break;
-    case 5:
+    case 6:
         DX_SEC(STR_SEC_RECORDS);
         x = DX_VAL(STR_L_BEST);
         if (s->st_best) dx_wfmt(x->value, 64, L"%02u:%02u", s->st_best / 60, s->st_best % 60);
@@ -744,7 +798,7 @@ static int dx_menu_hit(const dx_snap *s, const dx_menu *m, int x, int y, int px,
 
 /* -------------------------------------------------------------- HUD */
 static int dx_hud_w(float s) { return dx_S(s, 400); }
-static int dx_hud_h(float s) { return dx_S(s, 30) + 9 * dx_S(s, 21) + dx_S(s, 10); }
+static int dx_hud_h(float s) { return dx_S(s, 30) + 11 * dx_S(s, 21) + dx_S(s, 10); }
 
 static void dx_draw_hud(HDC dc, int x, int y, const dx_snap *s, dx_fonts *f) {
     float sc = dx_metrics_for(s->menu_scale).s;
@@ -827,6 +881,40 @@ static void dx_draw_hud(HDC dc, int x, int y, const dx_snap *s, dx_fonts *f) {
         dx_text(dc, f->text, DX_C_DIM, x + pad, yy, lw, lh, S(STR_H_POLICE), DT_LEFT);
         dx_text(dc, f->text, s->wanted_cur > 0 || s->patrol_left >= 0 || s->flee_left >= 0 ? RGB(230, 70, 70) : DX_C_VALUE,
                 x + pad + lw, yy, w - lw - 2 * pad, lh, v, DT_LEFT);
+        yy += lh;
+    }
+
+    {   /* case file being tracked */
+        COLORREF c = DX_C_VALUE;
+        int k = s->case_sel;
+        if (!s->code_rule) dx_wfmt(v, 96, L"-");
+        else if (k >= 0 && k < DX_CASES && s->cases[k].on) {
+            if (s->cases[k].known) { dx_wfmt(v, 96, S(STR_H_CASE_KNOWN), s->cases[k].name, s->case_ped_dist); c = RGB(235, 180, 60); }
+            else {
+                dx_wfmt(v, 96, S(STR_H_CASE_V), s->cases[k].name, (int)s->cases[k].stalk, DX_STALK_SECS, dx_stalk_text(s->stalk_st));
+                if (s->stalk_st == DX_ST_SPOTTED) c = RGB(230, 70, 70);
+                else if (s->stalk_st == DX_ST_TRAIL) c = RGB(90, 200, 110);
+            }
+        } else { dx_wfmt(v, 96, L"%ls", S(STR_H_CASE_NONE)); c = DX_C_DIM; }
+        dx_text(dc, f->text, DX_C_DIM, x + pad, yy, lw, lh, S(STR_H_CASE), DT_LEFT);
+        dx_text(dc, f->text, c, x + pad + lw, yy, w - lw - 2 * pad, lh, v, DT_LEFT);
+        yy += lh;
+
+        c = s->suspicion >= 80 ? RGB(230, 70, 70) : s->suspicion >= 50 ? RGB(235, 180, 60) : DX_C_VALUE;
+        if (s->det_on) {
+            c = RGB(230, 70, 70);
+            if (s->det_far_s > 0) dx_wfmt(v, 96, S(STR_H_DET_LOSING), s->det_dist, (int)s->det_far_s, (int)DX_DET_LOSE_SECS);
+            else if (s->det_dist < DX_DET_CATCH_DIST * 2) dx_wfmt(v, 96, L"%ls", S(STR_H_DET_CLOSE));
+            else dx_wfmt(v, 96, S(STR_H_DET), s->det_dist);
+        } else {
+            wchar_t bar[12];
+            int i = 0;
+            for (; i < 10; i++) bar[i] = i < s->suspicion / 10 ? 0x25A0 : 0x25A1;
+            bar[i] = 0;
+            dx_wfmt(v, 96, L"%ls  %d", bar, s->suspicion);
+        }
+        dx_text(dc, f->text, DX_C_DIM, x + pad, yy, lw, lh, S(STR_H_SUS), DT_LEFT);
+        dx_text(dc, f->text, c, x + pad + lw, yy, w - lw - 2 * pad, lh, v, DT_LEFT);
         yy += lh;
     }
 

@@ -54,6 +54,10 @@ int wmain(int argc, wchar_t **argv) {
     s.st_clean = 1; s.st_hot = 2; s.st_escapes = 3; s.st_cancel = 0; s.cyc_stars = 2; s.cyc_limit = 8; s.bag_att[0] = 1;
     s.level = 4; s.lvl_need = 2; s.cash = 3450; s.earned = 5200; s.best_pay = 2100; s.streak = 2; s.best_streak = 3;
     s.gear = (1 << DX_G_PHONE) | (1 << DX_G_SPEED) | (1 << DX_G_TRUNK); s.weapon = 2; s.flee_left = -1; s.bribes = 1; s.insured = 0; s.last_pay = 1050; s.event = DX_EV_RAIN; s.contracts_need = 1; s.patrol_left = -1;
+    s.code_rule = 1; s.suspicion = 72; s.case_sel = 1; s.stalk_st = DX_ST_TRAIL; s.case_ped_dist = 31; s.blood = 2;
+    s.cases[0].on = 1; s.cases[0].sin = DX_SIN_LOANSHARK; s.cases[0].tier = 1; s.cases[0].dist = 212; strcpy(s.cases[0].name, "Victor Kessler");
+    s.cases[1].on = 1; s.cases[1].sin = DX_SIN_KILLER; s.cases[1].tier = 3; s.cases[1].dist = 38; s.cases[1].stalk = 12.4f; strcpy(s.cases[1].name, "Daria Castell");
+    s.cases[2].on = 0;
     s.st_done = 3; s.st_late = 1; s.st_best = 312; s.st_avg = 455;
     s.hist_n = 2;
     dx_wfmt(s.hist[0], 96, L"2026-12-13 23:41 | SLAY | sure 06:12 | tanik 0 | oyun saati 23:10 | oda -2768,-6496");
@@ -91,9 +95,10 @@ int wmain(int argc, wchar_t **argv) {
         dx_row rows[DX_MAX_ROWS];
         int n = dx_rows(&s, t, rows);
         m.sel = dx_first_selectable(rows, n);
+        if (t == 2) for (int k = 0; k < 5; k++) dx_menu_move(&m, rows, n, +1, M.vis);   /* case list + tracking */
         if (t == 1) { dx_menu_move(&m, rows, n, +1, M.vis); dx_menu_move(&m, rows, n, +1, M.vis); }
-        if (t == 4) for (int k = 0; k < 9; k++) dx_menu_move(&m, rows, n, +1, M.vis);
-        if (t == 5) for (int k = 0; k < 8; k++) dx_menu_move(&m, rows, n, +1, M.vis);  /* scrolled */
+        if (t == 5) for (int k = 0; k < 9; k++) dx_menu_move(&m, rows, n, +1, M.vis);
+        if (t == 6) for (int k = 0; k < 8; k++) dx_menu_move(&m, rows, n, +1, M.vis);  /* scrolled */
         dx_draw_menu(dc, gap + t * (M.w + gap), gap, &s, &m, &f);
     }
     int hy = gap * 2 + M.h;

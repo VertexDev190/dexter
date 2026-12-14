@@ -480,6 +480,59 @@ int main(void) {
         CHECK(dx_second_bag(b, DX_DO_THROW, 2, 2) == -1);
     }
 
+    {   /* the Code: names, search circle, pay */
+        char nm[32];
+        dx_case_name(0, 1, nm, sizeof nm);
+        CHECK(strcmp(nm, "Victor Kessler") == 0);
+        dx_case_name(12 * 3 + 2, 0, nm, sizeof nm);
+        CHECK(strcmp(nm, "Tanya Pruitt") == 0);
+        dx_case_name(5, 1, nm, 4);
+        CHECK(strlen(nm) == 3);                                               /* cut, still terminated */
+        dx_vec3 ped = dx_v3(100, 200, 30);
+        for (int i = 0; i < 20; i++) {
+            dx_vec3 c = dx_case_area(ped, (float)i / 20.0f, (float)((i * 7) % 20) / 20.0f, 40.0f);
+            CHECK(dx_dist(c, ped) <= 40.0f + 1e-3f && c.z == 30.0f);         /* ped always inside the circle */
+        }
+        CHECK(dx_code_pay(1000, 0, 0) == 1000);
+        CHECK(dx_code_pay(1000, 0, 1400 + DX_STALK_BONUS) == 2700);
+        CHECK(dx_code_pay(1000, 1, 0) == 500 - DX_INNOCENT_PEN);
+        CHECK(dx_code_pay(-200, 1, 0) == -200 - DX_INNOCENT_PEN);           /* late + innocent: no halving of a loss */
+        CHECK(dx_case_pay[dx_sin_tier[DX_SIN_KILLER]] == 1400);
+    }
+    {   /* stalking */
+        CHECK(dx_stalk_state(60, 0) == DX_ST_FAR);
+        CHECK(dx_stalk_state(60, 1) == DX_ST_FAR);
+        CHECK(dx_stalk_state(30, 0) == DX_ST_TRAIL);
+        CHECK(dx_stalk_state(30, 1) == DX_ST_TRAIL);                        /* facing but far enough */
+        CHECK(dx_stalk_state(15, 1) == DX_ST_SPOTTED);
+        CHECK(dx_stalk_state(8, 0) == DX_ST_CLOSE);
+        CHECK(dx_stalk_state(8, 1) == DX_ST_SPOTTED);
+    }
+    {   /* suspicion */
+        CHECK(dx_sus_job(0, 2, 0, 0, 0, 0) == 16);
+        CHECK(dx_sus_job(0, 9, 0, 0, 0, 0) == DX_SUS_WIT_CAP);
+        CHECK(dx_sus_job(20, 0, 1, 1, 2, 0) == 20 + 15 + 30 + 24);
+        CHECK(dx_sus_job(10, 0, 0, 0, 0, 1) == 0);
+        CHECK(dx_sus_job(90, 5, 1, 2, 2, 0) == DX_SUS_MAX);
+    }
+    {   /* detective */
+        dx_det d = { 0, 0 };
+        int r = DX_DET_TAIL;
+        for (int i = 0; i < 19; i++) r = dx_det_step(&d, 250, 1, 1.0f);
+        CHECK(r == DX_DET_TAIL);
+        CHECK(dx_det_step(&d, 150, 1, 1.0f) == DX_DET_TAIL && d.far_s == 0);  /* came back: lose timer resets */
+        for (int i = 0; i < 20; i++) r = dx_det_step(&d, 250, 1, 1.0f);
+        CHECK(r == DX_DET_LOST);
+        memset(&d, 0, sizeof d);
+        CHECK(dx_det_step(&d, 5, 0, 5.0f) == DX_DET_TAIL);                    /* close but clean: nothing */
+        CHECK(dx_det_step(&d, 5, 1, 2.0f) == DX_DET_TAIL);
+        CHECK(dx_det_step(&d, 5, 1, 1.0f) == DX_DET_CAUGHT);
+        memset(&d, 0, sizeof d);
+        dx_det_step(&d, 5, 1, 2.0f);
+        dx_det_step(&d, 20, 1, 1.0f);
+        CHECK(d.near_s == 0);                                                 /* stepped away: catch timer resets */
+    }
+
     {   /* language tables: every id in both, same format arguments */
         CHECK(dx_str_filled(DX_LANG_TR) == STR_COUNT);
         CHECK(dx_str_filled(DX_LANG_EN) == STR_COUNT);

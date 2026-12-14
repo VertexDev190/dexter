@@ -3,7 +3,7 @@
 DEXTER turns the city into a night-shift job: pick a target, make it quiet, and get rid of every trace before the clock runs out.
 Clean work pays, sloppy work brings witnesses and police, and the money goes into the DEXTER MARKET.
 
-> Version **0.9.0-beta**. Menus in English and Turkish.
+> Version **0.10.0-beta** (unreleased). Menus in English and Turkish.
 
 ## Requirements
 
@@ -52,6 +52,13 @@ Witnesses who see you within 20 m call the police, so work at night and keep you
 - **Random events.** Rain, rush client, special order, hot zone, quiet night: each changes the pay or the witness rules for one job.
 - **DEXTER MARKET.** Permanent gear (gloves, silencer, wide trunk, phone), weapon upgrades (knife, silenced pistol, rifle) and supplies (bribe, extra time, cleaner, insurance).
 - Records and the last victims are in the HISTORY tab. The full list is in `mods\dexter_history.txt`.
+
+## The Code, stalking and the detective
+
+- **Case files (CASES tab).** Up to 3 files at a time: a name, a sin, a reward and a search circle on the map. Each file is a real person somewhere in the city. Pick one to track; with the **Code rule** on, killing anyone who is not on the board halves the pay, costs $300 and adds suspicion.
+- **Stalking.** Inside the circle, stay 12–45 m from the right person for 20 s without being seen. The trail meter only fills near the real one, so it works as hot/cold. Once identified, a **GUILTY** label appears over their head and the file pays +$300 more. If they turn and see you within 20 m, you lose trail and gain suspicion.
+- **Blood.** SHRED leaves blood at the scene, the first trunk load leaves blood in the trunk. Press J next to it for 4 s to clean. Blood still there when the job ends costs $150 and suspicion each.
+- **Suspicion and the detective.** Witnesses, late jobs, innocents and blood raise suspicion (0–100); clean jobs lower it. At 100 a detective tails your next job. Stay 200 m away for 20 s to lose him. If he is within 8 m for 3 s while you carry evidence, the job burns: −$1000 and the police.
 
 ## Screenshots
 
@@ -109,6 +116,12 @@ Hepsi `dexter.ini` içindeki `[keys]` bölümünden değiştirilebilir.
 - Temiz seri ödemeyi x2 ve x3 yapar.
 - Rastgele olaylar o işin kurallarını değiştirir.
 - Market'te kalıcı ekipman, silah yükseltmeleri ve sarf malzemeleri satılır.
+
+**Kod, iz sürme, dedektif:**
+- **DOSYA sekmesi:** 3 dosya; her biri şehirde gerçek bir kişi. Birini takibe al, bölgesi haritada işaretlenir. Kod kuralı açıkken dosyada olmayan birini öldürmek ödemeyi yarıya indirir, −$300 ve şüphe getirir.
+- **İz sürme:** Bölgede doğru kişiye 12–45 m mesafede 20 sn görünmeden kal. Sayaç sadece gerçek kişinin yakınında dolar (sıcak/soğuk). Dolunca başının üstünde **SUÇLU** yazar ve dosya +$300 fazla öder.
+- **Kan:** SHRED olay yerinde, ilk bagaj yüklemesi bagajda kan bırakır. Yanında 4 sn J ile temizle. İş bittiğinde kalan her iz −$150 ve şüphe.
+- **Şüphe ve dedektif:** Şüphe 100 olunca sıradaki işte bir dedektif peşine düşer. 20 sn boyunca 200 m uzak dur, ekersin. Kanıt üzerindeyken 8 m'de 3 sn yakalarsa iş yanar: −$1000 ve polis.
 
 **Bilinen kısıtlar:**
 - Sadece 1.0.2.1 desteklenir.
