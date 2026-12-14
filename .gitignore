@@ -1,9 +1,17 @@
-dexter.log
-dexter.ini
+# logs and local state
+*.log
 *.bak
 *.bak2
+
+# build artefacts (the shipped DLL in dist/ is tracked on purpose)
 build/
 dist/*.pdb
 dist/*.lib
 dist/*.exe
+
+# release packages are uploaded as release assets, not committed
 *.zip
+
+# the mod's own ini lives next to the dll while playing; the packaged default
+# (dist/dexter.ini) stays tracked so a clone has a working config
+/dexter.ini
