@@ -824,4 +824,51 @@ static inline int dx_det_step(dx_det *d, float dist, int evidence, float dt) {
 #define DX_CLEAN_SECS  4
 #define DX_BLOOD_PEN   150
 
+/* ---- PandaMart-inspired extras */
+/* police look away: bought on the market, the wanted ceiling is 0 for DX_LOOK_SECS real seconds */
+#define DX_PRICE_LOOK  2500
+#define DX_LOOK_SECS   300
+/* whole seconds left of a timer that ends at until_ms (rounded up); 0 when over */
+static inline int dx_secs_left(unsigned long long now_ms, unsigned long long until_ms) {
+    return until_ms > now_ms ? (int)((until_ms - now_ms + 999) / 1000) : 0;
+}
+/* an identified case ped begs (hands up) once, when you come this close */
+#define DX_BEG_DIST    6.0f
+#define DX_BEG_MS      10000
+
+/* the game's 64-bit model keys: MurmurHash3_x64_128 (seed 0) of the lower-case name, low 64 bits
+   after the final mix (h1 + h2). Found by PandaMart (Leering, MIT); its test values are in test_logic.c. */
+static inline uint64_t dx_rotl64(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+static inline uint64_t dx_fmix64(uint64_t k) {
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdull; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ull; return k ^ (k >> 33);
+}
+static inline uint64_t dx_mm3(const char *s) {
+    const uint64_t c1 = 0x87c37b91114253d5ull, c2 = 0x4cf5ad432745937full;
+    const unsigned char *d = (const unsigned char *)s;
+    size_t len = 0;
+    while (d[len]) len++;
+    uint64_t h1 = 0, h2 = 0;
+    size_t nb = len / 16;
+    for (size_t i = 0; i < nb; i++) {
+        uint64_t k1 = 0, k2 = 0;
+        for (int b = 7; b >= 0; b--) { k1 = k1 << 8 | d[i * 16 + b]; k2 = k2 << 8 | d[i * 16 + 8 + b]; }
+        k1 *= c1; k1 = dx_rotl64(k1, 31); k1 *= c2; h1 ^= k1;
+        h1 = dx_rotl64(h1, 27); h1 += h2; h1 = h1 * 5 + 0x52dce729;
+        k2 *= c2; k2 = dx_rotl64(k2, 33); k2 *= c1; h2 ^= k2;
+        h2 = dx_rotl64(h2, 31); h2 += h1; h2 = h2 * 5 + 0x38495ab5;
+    }
+    const unsigned char *t = d + nb * 16;
+    size_t tl = len & 15;
+    uint64_t k1 = 0, k2 = 0;
+    for (size_t i = tl; i > 8; i--) k2 ^= (uint64_t)t[i - 1] << ((i - 9) * 8);
+    if (tl > 8) { k2 *= c2; k2 = dx_rotl64(k2, 33); k2 *= c1; h2 ^= k2; }
+    for (size_t i = tl < 8 ? tl : 8; i > 0; i--) k1 ^= (uint64_t)t[i - 1] << ((i - 1) * 8);
+    if (tl) { k1 *= c1; k1 = dx_rotl64(k1, 31); k1 *= c2; h1 ^= k1; }
+    h1 ^= len; h2 ^= len;
+    h1 += h2; h2 += h1;
+    h1 = dx_fmix64(h1); h2 = dx_fmix64(h2);
+    return h1 + h2;
+}
+static inline int dx_beg_ready(int known, int begged, float dist) { return known && !begged && dist >= 0 && dist <= DX_BEG_DIST; }
+
 #endif

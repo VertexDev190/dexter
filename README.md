@@ -59,6 +59,11 @@ Witnesses who see you within 20 m call the police, so work at night and keep you
 - **Stalking.** Inside the circle, stay 12–45 m from the right person for 20 s without being seen. The trail meter only fills near the real one, so it works as hot/cold. Once identified, a **GUILTY** label appears over their head and the file pays +$300 more. If they turn and see you within 20 m, you lose trail and gain suspicion.
 - **Blood.** SHRED leaves blood at the scene, the first trunk load leaves blood in the trunk. Press J next to it for 4 s to clean. Blood still there when the job ends costs $150 and suspicion each.
 - **Suspicion and the detective.** Witnesses, late jobs, innocents and blood raise suspicion (0–100); clean jobs lower it. At 100 a detective tails your next job. Stay 200 m away for 20 s to lose him. If he is within 8 m for 3 s while you carry evidence, the job burns: −$1000 and the police.
+- **Begging, police look away.** An identified suspect raises their hands and begs when you walk up to them. Market: **Police look away** ($2500) keeps your wanted level at 0 for 5 minutes; not while you are wanted. K picks the person the game says you are aiming at, if any.
+
+## Credits
+
+The aim target, the hands-up task and the 5-minute police look-away follow what [PandaMart](https://github.com/Leering/PandaMart) (Leering, MIT licence) found on this same game build: native addresses and argument shapes. No PandaMart code is copied; DEXTER's C is written anew.
 
 ## Screenshots
 
@@ -122,6 +127,7 @@ Hepsi `dexter.ini` içindeki `[keys]` bölümünden değiştirilebilir.
 - **İz sürme:** Bölgede doğru kişiye 12–45 m mesafede 20 sn görünmeden kal. Sayaç sadece gerçek kişinin yakınında dolar (sıcak/soğuk). Dolunca başının üstünde **SUÇLU** yazar ve dosya +$300 fazla öder.
 - **Kan:** SHRED olay yerinde, ilk bagaj yüklemesi bagajda kan bırakır. Yanında 4 sn J ile temizle. İş bittiğinde kalan her iz −$150 ve şüphe.
 - **Şüphe ve dedektif:** Şüphe 100 olunca sıradaki işte bir dedektif peşine düşer. 20 sn boyunca 200 m uzak dur, ekersin. Kanıt üzerindeyken 8 m'de 3 sn yakalarsa iş yanar: −$1000 ve polis.
+- **Yalvarma, polis görmezden gelsin:** Tanınmış şüpheli yanına gelince ellerini kaldırıp yalvarır. Market: **Polis görmezden gelsin** ($2500) 5 dakika aranma seviyeni 0 tutar; aranırken alınamaz. K, oyunun nişan aldığın kişi dediği kişiyi seçer. Bu kısım PandaMart'ın (Leering, MIT) bulgularına dayanır.
 
 **Bilinen kısıtlar:**
 - Sadece 1.0.2.1 desteklenir.

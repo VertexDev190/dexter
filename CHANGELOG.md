@@ -7,7 +7,11 @@
 - Stalking: 20 s at 12-45 m unseen identifies the file's ped (GUILTY label, +$300).
 - Blood at the scene and in the trunk; clean it with J (4 s) or pay for it at the end of the job.
 - Suspicion 0-100 (saved): full means a detective (a recruited driver or walker) tails the next job. Lose him at 200 m for 20 s, or get caught with evidence.
-- K now picks the ped in the middle of the screen, then the nearest.
+- K now picks the game's aim/interaction target first, then the ped in the middle of the screen, then the nearest.
+
+### Begging, police look away (after PandaMart's findings)
+- An identified case ped raises their hands when you come within 6 m (once per file).
+- Market: Police look away, $2500, wanted ceiling 0 for 5 real minutes; not while wanted; the mod's own stars are held back too.
 - HUD rows File and Heat; world labels for the suspect, blood and the detective.
 
 ## 0.9.0-beta — 2026-12-13

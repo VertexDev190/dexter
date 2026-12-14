@@ -95,6 +95,8 @@ enum {
     STR_T_CASE_SEL, STR_T_CASE_UNSEL, STR_T_CASE_COLD, STR_T_KNOWN, STR_T_SPOTTED, STR_T_GUILTY, STR_T_INNOCENT,
     STR_T_CLEANING, STR_T_CLEANED, STR_T_CLEAN_ABORT, STR_T_BLOOD_LEFT, STR_T_DET_START, STR_T_DET_LOST, STR_T_DET_CAUGHT,
     STR_T_DET_GONE, STR_T_SUS_FULL, STR_HN_CLEAN, STR_HN_CLEAN_TRUNK, STR_HN_CASE_AREA, STR_HN_CASE_NEAR,
+    /* PandaMart-inspired: police look away, begging, map blips */
+    STR_A_LOOKAWAY, STR_V_LOOK_LEFT, STR_T_LOOK_ON, STR_T_LOOK_OFF, STR_T_LOOK_ACTIVE, STR_T_LOOK_WANTED, STR_T_BEG, STR_T_BAGS_FIRST,
     STR_COUNT
 };
 
@@ -263,6 +265,11 @@ static const wchar_t *const k_str_tr[STR_COUNT] = {
     [STR_T_SUS_FULL] = L"Şüphe doldu: sıradaki işte bir dedektif gelecek", [STR_HN_CLEAN] = L"%ls: kanı temizle",
     [STR_HN_CLEAN_TRUNK] = L"%ls: bagajı temizle", [STR_HN_CASE_AREA] = L"Dosya bölgesine git (%.0f m)",
     [STR_HN_CASE_NEAR] = L"Yakında! 12-45 m mesafede takip et (iz %d/%d)",
+    [STR_A_LOOKAWAY] = L"Polis görmezden gelsin · 5 dk", [STR_V_LOOK_LEFT] = L"aktif %d:%02d",
+    [STR_T_LOOK_ON] = L"Polis %d dakika seni görmezden gelecek", [STR_T_LOOK_OFF] = L"Süre doldu: polis yine seni görüyor",
+    [STR_T_LOOK_ACTIVE] = L"Zaten aktif: %d:%02d kaldı", [STR_T_LOOK_WANTED] = L"Aranırken olmaz: önce rüşvet ver",
+    [STR_T_BEG] = L"%hs ellerini kaldırdı. Yalvarıyor...",
+    [STR_T_BAGS_FIRST] = L"Önce önceki işi bitir: %d torba hâlâ dışarıda",
 };
 
 static const wchar_t *const k_str_en[STR_COUNT] = {
@@ -430,6 +437,11 @@ static const wchar_t *const k_str_en[STR_COUNT] = {
     [STR_T_SUS_FULL] = L"Suspicion full: a detective comes on the next job", [STR_HN_CLEAN] = L"%ls: clean the blood",
     [STR_HN_CLEAN_TRUNK] = L"%ls: clean the trunk", [STR_HN_CASE_AREA] = L"Go to the case area (%.0f m)",
     [STR_HN_CASE_NEAR] = L"Close! Trail at 12-45 m (trail %d/%d)",
+    [STR_A_LOOKAWAY] = L"Police look away · 5 min", [STR_V_LOOK_LEFT] = L"active %d:%02d",
+    [STR_T_LOOK_ON] = L"The police will ignore you for %d minutes", [STR_T_LOOK_OFF] = L"Time's up: the police see you again",
+    [STR_T_LOOK_ACTIVE] = L"Already active: %d:%02d left", [STR_T_LOOK_WANTED] = L"Not while wanted: use a bribe first",
+    [STR_T_BEG] = L"%hs raises their hands. Begging...",
+    [STR_T_BAGS_FIRST] = L"Finish the last job first: %d bags still out",
 };
 
 static const wchar_t *const *const k_str_tables[DX_LANG_COUNT] = { k_str_tr, k_str_en };

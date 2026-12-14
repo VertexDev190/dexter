@@ -555,6 +555,22 @@ int main(void) {
         CHECK(strcmp(x, "d,d,ls,.0f,d,") == 0);
     }
 
+    /* PandaMart-inspired extras */
+    CHECK(dx_mm3("coquette4") == 0x96f79e5e3405b7e9ull);                                     /* PandaMart D10_MODEL */
+    CHECK(dx_mm3("System.Threading.Tasks.Task`1<RSGS.Core.Vehicle>") == 0xb160382e3f59ff92ull); /* PandaMart VEHICLE_TASK */
+    CHECK(dx_secs_left(1000, 1000) == 0);
+    CHECK(dx_secs_left(2000, 1000) == 0);
+    CHECK(dx_secs_left(1000, 1001) == 1);
+    CHECK(dx_secs_left(0, 300000) == 300);
+    CHECK(dx_secs_left(1, 300000) == 300);
+    CHECK(dx_secs_left(1000, 300000) == 299);
+    CHECK(dx_beg_ready(1, 0, 5.0f));
+    CHECK(dx_beg_ready(1, 0, DX_BEG_DIST));
+    CHECK(!dx_beg_ready(1, 0, 6.5f));
+    CHECK(!dx_beg_ready(0, 0, 3.0f));
+    CHECK(!dx_beg_ready(1, 1, 3.0f));
+    CHECK(!dx_beg_ready(1, 0, -1.0f));
+
     printf("%d/%d tests passed\n", total - fails, total);
     free(MEM);
     return fails ? 1 : 0;

@@ -21,7 +21,7 @@ enum {
     DX_A_SET_POLICE, DX_A_CLOCK_SCAN, DX_A_CLOCK_0 /* .. +5 */,
     DX_A_CLK_H = DX_A_CLOCK_0 + 6, DX_A_CLK_M, DX_A_CANCEL, DX_A_SKIP_NIGHT,
     DX_A_BUY_GEAR /* .. +3 */, DX_A_BRIBE_BUY = DX_A_BUY_GEAR + 4, DX_A_BRIBE_USE, DX_A_BUY_TIME, DX_A_BUY_CLEANER, DX_A_BUY_INSURE,
-    DX_A_BUY_WEAPON, DX_A_SET_LANG, DX_A_CASE_0 /* .. +2 */, DX_A_SET_CODE = DX_A_CASE_0 + DX_CASES
+    DX_A_BUY_WEAPON, DX_A_SET_LANG, DX_A_CASE_0 /* .. +2 */, DX_A_SET_CODE = DX_A_CASE_0 + DX_CASES, DX_A_BUY_LOOK
 };
 
 enum { DX_NATIVE_SEARCH, DX_NATIVE_HOOKED, DX_NATIVE_READONLY };
@@ -64,6 +64,7 @@ typedef struct {
     /* the Code, stalking, blood, detective */
     int code_rule, suspicion, case_sel, stalk_st, det_on, blood, cleaning;   /* blood: bit0 scene, bit1 trunk; cleaning: s left */
     float case_ped_dist, det_dist, det_far_s;
+    int look_left;   /* police look away: seconds left, 0 off */
     struct { int on, sin, tier, known; float stalk, dist; char name[24]; } cases[DX_CASES];   /* dist: to the area centre */
     int lab_n; struct { int kind; dx_vec3 pos; } labs[4];
     int keys[DX_K_COUNT];
@@ -469,6 +470,9 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
         if (s->bribes <= 0) dx_wfmt(x->value, 64, L"%ls", S(STR_V_NO_ENVELOPE));
         else if (s->wanted_cur > 0) dx_wfmt(x->value, 64, S(STR_V_BRIBE_STARS), s->wanted_cur);
         else dx_wfmt(x->value, 64, L"%ls", S(STR_V_NOT_WANTED));
+        x = dx_row_add(r, &n, s->look_left ? DX_ROW_VALUE : DX_ROW_ACTION, DX_A_BUY_LOOK, S(STR_A_LOOKAWAY));
+        if (s->look_left) dx_wfmt(x->value, 64, S(STR_V_LOOK_LEFT), s->look_left / 60, s->look_left % 60);
+        else dx_wfmt(x->value, 64, L"$%d", DX_PRICE_LOOK);
         x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_BUY_TIME, S(STR_A_BUY_TIME));
         if (s->cyc_on && s->time_left >= 0) dx_wfmt(x->value, 64, L"$%d%ls", DX_PRICE_TIME, s->extra_min ? S(STR_V_BOUGHT) : L"");
         else dx_wfmt(x->value, 64, S(STR_V_NO_JOB_PRICE), DX_PRICE_TIME);

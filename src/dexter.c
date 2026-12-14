@@ -62,6 +62,11 @@ static const char *const k_bag_names[] = {
     "prop_bin_bag_01", "prop_trash_bag_01", "prop_trashbag_01", "prop_garbage_bag_01",
 };
 
+/* 64-bit names (this game's own props, from PandaMart's stash): hashed with dx_mm3 */
+static const char *const k_bag_names64[] = {
+    "prop_am_com_cash_binbag_01a", "prop_am_con_bag_player_duffle_01a",
+};
+
 /* host-owned keys (VODKA README): F5 F6 F7 F8 F9 F10 F12 G H X */
 static const int k_host_keys[] = { 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7B, 'G', 'H', 'X' };
 static const char *const k_key_ini[DX_K_COUNT] = {
@@ -189,10 +194,21 @@ static int mem_check(uint64_t a, size_t n, int (*okp)(DWORD)) {
     return 1;
 }
 
+/* The game image never goes away: a checked memcpy there. Anything else (heap, pools, other
+ * modules during the base search) can be freed by another thread between the check and the copy
+ * (crash 2026-12-14 at dexter.dll+0x320e, a read of a just-unmapped page), so it is read with
+ * ReadProcessMemory, which fails instead of faulting. */
+static volatile uint64_t g_img_lo, g_img_hi;
 static int rd(uint64_t a, void *out, size_t n) {
-    if (!mem_check(a, n, prot_readable)) return 0;
-    memcpy(out, (const void *)(uintptr_t)a, n);
-    return 1;
+    uint64_t end = a + n;
+    if (a < 0x10000 || n == 0 || end < a || end > 0x7FFFFFFFFFFFull) return 0;
+    if (g_img_hi && a >= g_img_lo && end <= g_img_hi) {
+        if (!mem_check(a, n, prot_readable)) return 0;
+        memcpy(out, (const void *)(uintptr_t)a, n);
+        return 1;
+    }
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)a, out, n, &got) && got == n;
 }
 
 static int wr(uint64_t a, const void *src, size_t n) {
@@ -610,7 +626,7 @@ static int install_hook(void) {
 
 /* ----------------------------------------------------------------- state */
 typedef struct { int kind; uint64_t at; uint64_t ent; dx_vec3 expect; int bag; } dx_probe;
-typedef struct { int on; uint64_t ent; uint32_t id; uint64_t vt; int sin, tier, male, known; char name[24]; dx_vec3 area, last; float stalk; } dx_case;
+typedef struct { int on; uint64_t ent; uint32_t id; uint64_t vt; int sin, tier, male, known; char name[24]; dx_vec3 area, last; float stalk; int begged; } dx_case;
 enum { PROBE_NONE, PROBE_TELEPORT, PROBE_SEAT };
 
 static struct {
@@ -649,9 +665,11 @@ static struct {
     int code_guilty, code_innocent, code_bonus;
     int blood_spot, blood_trunk, blood_trunk_set, blood_old, cleaning, clean_left; dx_vec3 blood_pos; uint64_t blood_car;
     int det_on, det_in_car, det_done; uint64_t det_ent, det_ped, det_g[2], det_task_at, det_retry_at; float det_dist; dx_det det;
+    uint64_t look_until; int look_max, look_reset_n, look_clear_n;   /* police look away (ms, GetTickCount64) */
     wchar_t hint[96];
 } S;
 static void code_judge(uint64_t victim);
+static void look_buy(void);
 static int code_finish(int total, int late, int wit, int clean);
 static void det_release(const char *why);
 static void blood_reset(void);
@@ -823,9 +841,22 @@ static int ensure_bag_model(void) {
         return 0;
     }
     S.bag_list_done = 1;
-    if (S.hash_wide) {
-        dlog("model hashes are 64-bit (selftest: VALID ids with nonzero upper32) - joaat32 name list cannot match, skipped. "
-             "Look at a bag and use menu TASIMA > 'Baktigin objeyi torba yap'");
+    if (S.hash_wide) {   /* 64-bit keys: MurmurHash3 of the name (dx_mm3) */
+        for (size_t i = 0; i < sizeof k_bag_names64 / sizeof k_bag_names64[0]; i++) {
+            uint64_t h = dx_mm3(k_bag_names64[i]);
+            if (model_id_for(h, &id)) {
+                dlog("bag model found: %s (mm3 0x%016llx) id=0x%x", k_bag_names64[i], (unsigned long long)h, id);
+                EnterCriticalSection(&g_cfg_cs);
+                g_cfg.bag_hash = h;
+                snprintf(g_cfg.bag_name, sizeof g_cfg.bag_name, "%s", k_bag_names64[i]);
+                LeaveCriticalSection(&g_cfg_cs);
+                cfg_save();
+                S.bag_model_id = id; S.bag_model_ok = 1;
+                return 1;
+            }
+            dlog("tried: %s (mm3 0x%016llx) - no model id", k_bag_names64[i], (unsigned long long)h);
+        }
+        dlog("model hashes are 64-bit and no name matched - look at a bag and use menu TASIMA > 'Baktigin objeyi torba yap'");
         return 0;
     }
     for (size_t i = 0; i < sizeof k_bag_names / sizeof k_bag_names[0]; i++) {
@@ -1660,6 +1691,11 @@ static void update_clock(void) {
 #define NH_GET_MAX_WANTED_LEVEL    0x1D4867B52FB3052Eull
 #define NH_GET_WANTED_SCORE        0xB7E09B7422A029FEull
 #define NH_ARE_WITNESSES_ACTIVE    0xD7790B74961E7E88ull
+/* PandaMart v2 (Leering, MIT) uses these on this same build; shapes from natives.json */
+#define NH_INTERACTION_TARGET      0x3CD0DB1EC11E0857ull   /* 4: player, Entity* out (16 bytes), bool, bool -> BOOL */
+#define NH_TASK_HANDS_UP           0x865806EF0D154CE6ull   /* 7: ped, ms, facing ped, time to face, flags */
+/* No map blips: BLIP_ADD_FOR_COORDS crashed the game (null read inside the native, 2026-12-14) when
+   called from DEXTER's hook, which is not a script thread; PandaMart calls it from a script thread. */
 
 typedef struct { uint64_t *args; uint64_t *ret; int32_t argc, pad; } nat_ctx;
 typedef void (*fn_stub_t)(nat_ctx *);
@@ -1942,6 +1978,7 @@ static int wanted_now(void) {
 /* 1 = set through the native, 2 = through the impl, 0 = not possible */
 static int wanted_set(int lvl) {
     uint64_t g[2], r[4];
+    if (lvl > 0 && S.look_until) { dlog("police: wanted %d not given - the police look away", lvl); return 0; }
     if (g_nat_ready && nat_player(g)) {
         uint64_t a[3] = { g[0], g[1], (uint64_t)(uint32_t)lvl };
         int mx = nat_call(NH_GET_MAX_WANTED_LEVEL, NULL, 0, r) ? (int32_t)r[0] : -1;
@@ -2066,7 +2103,15 @@ static void act_main(void) {
          veh_class(c.veh_near), (unsigned long long)S.chain.car, (unsigned long long)S.chain.boat, c.boat_travel, S.bags[0].state,
          S.bags[1].state, S.bags[2].state, S.bags[3].state, d.what, d.bag + 1, d.why);
     if (d.what == DX_DO_SHRED) { do_shred(); return; }
-    if (d.what == DX_DO_NONE) return;
+    if (d.what == DX_DO_NONE) {
+        /* a new body while the last job's bags are still out: SHRED waits for them (one job at a time) */
+        int out = DX_BAGS - dx_bags_count(S.bags, DX_BAG_NONE);
+        if (S.target && S.dead && dx_bags_active(S.bags)) {
+            dlog("shred: waits - %d bags of the running job are still out", out);
+            toast(4, S(STR_T_BAGS_FIRST), out);
+        }
+        return;
+    }
     dx_vec3 vpos = dx_v3(0, 0, 0);
     if (d.veh) dx_ent_pos(rd, d.veh, &vpos);
     dx_apply(S.bags, &S.chain, d, vpos, vpos.z, g_ticks);
@@ -2202,8 +2247,20 @@ static void act_target(void) {
     if (!open_pool(RVA_PED_POOL, &p, "ped")) return;
     float d = -1;
     uint64_t e = 0;
-    update_camera();
-    if (S.cam_ok) {   /* the ped in the middle of the screen first, so you pick who you mean in a crowd */
+    uint64_t aim[2] = { 0, 0 }, r[4];
+    uint64_t ia[4] = { 0, (uint64_t)(uintptr_t)aim, 0, 1 };   /* player 0 (PandaMart's call) */
+    if (g_nat_ready && nat_call(NH_INTERACTION_TARGET, ia, 4, r) && (r[0] & 0xff) && (aim[0] || aim[1])) {
+        for (uint32_t i = 0; i < p.max && !e; i++) {
+            uint64_t x, g[2];
+            dx_vec3 pos;
+            if (!dx_pool_get(rd, &p, i, &x) || x == S.player || !dx_ent_pos(rd, x, &pos) || dx_dist(pos, S.ppos) > 150.0f) continue;
+            if (ent_guid(x, g) && g[0] == aim[0] && g[1] == aim[1]) { e = x; d = dx_dist(pos, S.ppos); }
+        }
+        dlog("target: game interaction target %016llx:%016llx -> %s", (unsigned long long)aim[0], (unsigned long long)aim[1],
+             e ? "a ped in the pool (picked)" : "no ped within 150 m (vehicle or object?)");
+    }
+    if (!e) update_camera();
+    if (!e && S.cam_ok) {   /* the ped in the middle of the screen, so you pick who you mean in a crowd */
         float best = -1;
         for (uint32_t i = 0; i < p.max; i++) {
             uint64_t x;
@@ -2378,6 +2435,7 @@ static void bribe_update(void) {
     if (S.bribe_restore_at && g_ticks >= S.bribe_restore_at) {
         S.bribe_restore_at = 0;
         uint64_t r[4], m = (uint64_t)(S.bribe_max > 0 ? S.bribe_max : 5);
+        if (S.look_until) m = 0;   /* the police look away: the ceiling stays 0 */
         int ok = nat_call(NH_SET_MAX_WANTED_LEVEL, &m, 1, r);
         dlog("%s: max wanted back to %d ok=%d", k, (int)m, ok);
         S.bribe_check_at = g_ticks + 10;
@@ -2409,6 +2467,7 @@ static void market(int a) {
     case DX_A_BRIBE_USE: {
         if (g_cfg.bribes <= 0) { toast(3, S(STR_T_NO_BRIBE)); return; }
         if (S.bribe_check_at || S.bribe_restore_at) { toast(3, S(STR_T_CLEARING)); return; }
+        if (S.look_until) { int sl = dx_secs_left(GetTickCount64(), S.look_until); toast(3, S(STR_T_LOOK_ACTIVE), sl / 60, sl % 60); return; }
         int w = wanted_now();
         if (w == 0) { toast(3, S(STR_T_NOT_WANTED)); return; }
         if (w < 0 || !g_nat_ready) { toast(3, S(STR_T_STARS_UNREAD)); return; }
@@ -2617,6 +2676,17 @@ static void case_select(int i) {
 }
 
 /* stalking the tracked file's ped, every 6 ticks (0.2 s) */
+/* an identified case ped you walk up to raises their hands once (TASK_HANDS_UP as PandaMart calls it) */
+static void beg_start(dx_case *c) {
+    uint64_t g[2], r[4];
+    c->begged = 1;
+    if (!ent_guid(c->ent, g)) { dlog("beg %s: no guid", c->name); return; }
+    uint64_t a[7] = { g[0], g[1], DX_BEG_MS, 0, 0, 0xFFFFFFFFull, 0 };
+    int ok = nat_call(NH_TASK_HANDS_UP, a, 7, r);
+    dlog("beg %s: TASK_HANDS_UP %d ms at %.1f m ok=%d", c->name, DX_BEG_MS, S.case_ped_dist, ok);
+    if (ok) toast_front(5, S(STR_T_BEG), c->name);
+}
+
 static void stalk_update(void) {
     int i = S.case_sel;
     S.case_ped_dist = -1;
@@ -2625,6 +2695,7 @@ static void stalk_update(void) {
     dx_vec3 pos, f;
     if (!dx_ent_pos(rd, c->ent, &pos)) return;
     S.case_ped_dist = dx_dist(pos, S.ppos);
+    if (dx_beg_ready(c->known, c->begged, S.case_ped_dist)) beg_start(c);
     if (c->known) return;
     int facing = ent_fwd(c->ent, &f) && dx_facing(pos, f, S.ppos, DX_STALK_DOT);
     int st = dx_stalk_state(S.case_ped_dist, facing);
@@ -2903,6 +2974,68 @@ static int code_finish(int total, int late, int wit, int clean) {
     return t;
 }
 
+/* ================================================== police look away
+ * As PandaMart v2's bribes (Leering, MIT licence; same game build): the wanted ceiling is 0 for
+ * 5 minutes and any level is cleared each tick. */
+static void look_buy(void) {
+    uint64_t now = GetTickCount64(), r[4], m = 0;
+    if (S.look_until) {
+        int sl = dx_secs_left(now, S.look_until);
+        toast(3, S(STR_T_LOOK_ACTIVE), sl / 60, sl % 60);
+        return;
+    }
+    if (!g_nat_ready) { toast(3, S(STR_T_STARS_UNREAD)); return; }
+    int w = wanted_now();
+    if (w < 0) { toast(3, S(STR_T_STARS_UNREAD)); return; }
+    if (w > 0 || S.bribe_check_at || S.bribe_restore_at) { toast(3, S(STR_T_LOOK_WANTED)); return; }
+    if (!pay_cash(DX_PRICE_LOOK, "police look away")) return;
+    int mx = nat_call(NH_GET_MAX_WANTED_LEVEL, NULL, 0, r) ? (int32_t)r[0] : -1;
+    if (!nat_call(NH_SET_MAX_WANTED_LEVEL, &m, 1, r)) {
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.cash += DX_PRICE_LOOK;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("LOOK AWAY: SET_MAX_WANTED_LEVEL not callable - refunded");
+        toast(3, S(STR_T_STARS_UNREAD));
+        return;
+    }
+    S.look_max = mx > 0 ? mx : 5;
+    S.look_until = now + DX_LOOK_SECS * 1000ull;
+    S.look_reset_n = S.look_clear_n = 0;
+    S.flee_until = 0;
+    S.search_until = 0;
+    dlog("LOOK AWAY bought: max wanted %d -> 0 for %d s (read back %d)", mx, DX_LOOK_SECS,
+         nat_call(NH_GET_MAX_WANTED_LEVEL, NULL, 0, r) ? (int32_t)r[0] : -1);
+    toast(5, S(STR_T_LOOK_ON), DX_LOOK_SECS / 60);
+}
+
+static void look_update(void) {
+    if (!S.look_until || g_ticks % 15 || !g_nat_ready) return;
+    uint64_t r[4], m = 0, now = GetTickCount64();
+    if (now >= S.look_until) {
+        m = (uint64_t)S.look_max;
+        int ok = nat_call(NH_SET_MAX_WANTED_LEVEL, &m, 1, r);
+        dlog("LOOK AWAY over: max wanted back to %d ok=%d (game raised the ceiling %d times, stars cleared %d times)", S.look_max, ok,
+             S.look_reset_n, S.look_clear_n);
+        S.look_until = 0;
+        toast(4, S(STR_T_LOOK_OFF));
+        return;
+    }
+    if (nat_call(NH_GET_MAX_WANTED_LEVEL, NULL, 0, r) && (int32_t)r[0] != 0) {
+        int was = (int32_t)r[0];
+        nat_call(NH_SET_MAX_WANTED_LEVEL, &m, 1, r);
+        if (S.look_reset_n++ < 5) dlog("look away: the max wanted level was %d again - back to 0", was);
+    }
+    int w = wanted_now();
+    if (w > 0) {
+        uint64_t g[2];
+        if (nat_player(g)) nat_call(NH_CLEAR_PLAYER_WANTED_LEVEL, g, 2, r);
+        wanted_set(0);
+        if (S.look_clear_n++ < 10) dlog("look away: wanted %d cleared", w);
+    }
+}
+
+
 static void run_action(int a) {
     if (a >= DX_A_BUY_GEAR && a <= DX_A_BUY_WEAPON) { market(a); return; }
     switch (a) {
@@ -2913,6 +3046,7 @@ static void run_action(int a) {
     case DX_A_ROOM_GPS: act_room_gps(); break;
     case DX_A_ACTION: if (!clean_try()) act_main(); break;
     case DX_A_CASE_0: case DX_A_CASE_0 + 1: case DX_A_CASE_0 + 2: case_select(a - DX_A_CASE_0); break;
+    case DX_A_BUY_LOOK: look_buy(); break;
     case DX_A_CLONE_BAG: clone_bag_model(); break;
     case DX_A_CANCEL: cycle_cancel(); break;
     case DX_A_SKIP_NIGHT: skip_to_night(); break;
@@ -3065,7 +3199,8 @@ static void publish(void) {
         s.label_pos = dx_add(S.corpse_pos, dx_v3(0, 0, 1.0f));
     }
     s.code_rule = g_cfg.code_rule; s.suspicion = g_cfg.suspicion; s.case_sel = S.case_sel; s.stalk_st = S.stalk_st;
-    s.det_on = S.det_on; s.det_dist = S.det_dist; s.det_far_s = S.det.far_s; s.case_ped_dist = S.case_ped_dist;
+    s.det_on = S.det_on; s.det_dist = S.det_dist; s.det_far_s = S.det.far_s;
+    s.look_left = S.look_until ? dx_secs_left(GetTickCount64(), S.look_until) : 0; s.case_ped_dist = S.case_ped_dist;
     s.blood = (S.blood_spot ? 1 : 0) | (S.blood_trunk ? 2 : 0);
     s.cleaning = S.cleaning ? (S.clean_left + 29) / 30 : 0;
     for (int i = 0; i < DX_CASES; i++) {
@@ -3168,6 +3303,7 @@ static void tick(void) {
         stalk_update();
         clean_update();
         det_update();
+        look_update();
         if (g_cfg.hud_on || g_menu_open || S.case_sel >= 0 || S.blood_spot || S.blood_trunk || S.det_on) update_camera();
         run_probes();
     }
@@ -3501,6 +3637,14 @@ static DWORD WINAPI init_thread(LPVOID unused) {
     }
     if (!b) { dlog("image base NOT found after 10 minutes - mod stays idle"); return 0; }
     g_base = b;
+    {   /* the image range, for rd's fast path */
+        uint32_t lfanew = 0, size = 0;
+        if (rd(b + 0x3c, &lfanew, 4) && lfanew < 0x1000 && rd(b + lfanew + 0x50, &size, 4) && size) {
+            g_img_lo = b;
+            g_img_hi = b + size;
+        }
+        dlog("image size 0x%x (direct reads inside it, ReadProcessMemory outside)", size);
+    }
     if (install_hook()) {
         InterlockedExchange(&g_native_state, DX_NATIVE_HOOKED);
         InterlockedExchange(&g_hooked, 1);
@@ -3530,6 +3674,11 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         _snwprintf(g_ini, MAX_PATH, L"%lsdexter.ini", dir);
         _snwprintf(g_logpath, MAX_PATH, L"%lsdexter.log", dir);
         _snwprintf(g_histpath, MAX_PATH, L"%lsdexter_history.txt", dir);
+        {   /* keep the last run's log: a crash and a restart must not wipe it */
+            wchar_t prev[MAX_PATH];
+            _snwprintf(prev, MAX_PATH, L"%lsdexter.prev.log", dir);
+            MoveFileExW(g_logpath, prev, MOVEFILE_REPLACE_EXISTING);
+        }
         g_log = _wfopen(g_logpath, L"w");
         dlog("DEXTER %s loaded, pid=%lu, host module=0x%llx", DX_VERSION_A, GetCurrentProcessId(),
              (unsigned long long)(uintptr_t)GetModuleHandleW(NULL));
