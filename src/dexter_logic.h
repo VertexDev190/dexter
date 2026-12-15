@@ -711,7 +711,7 @@ static inline const dx_nat *dx_nat_find(const dx_nat *t, int n, uint64_t h) {
  * ped pays the file; killing anyone else while the Code is on breaks it. */
 #define DX_CASES          3
 #define DX_CASE_MIN_DIST  80.0f
-#define DX_CASE_MAX_DIST  400.0f
+#define DX_CASE_MAX_DIST  2000.0f   /* the whole streamed ped pool; a case stays until 2 km away */
 #define DX_CASE_AREA      60.0f    /* radius of the search circle shown on the map */
 #define DX_CASE_SENSE     25.0f    /* this close the HUD says the file's ped is near */
 enum { DX_SIN_LOANSHARK, DX_SIN_ARSON, DX_SIN_KILLER, DX_SIN_TRAFFICKER, DX_SIN_DRUNK, DX_SIN_BLACKMAIL, DX_SIN_COUNT };

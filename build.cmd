@@ -8,6 +8,10 @@ echo [1/4] dexter.dll
 echo [2/4] unit tests
 "%ZIG%" cc -O2 -Wall -Wextra -finput-charset=UTF-8 -o dist\test_logic.exe tests\test_logic.c -lm || exit /b 1
 dist\test_logic.exe || exit /b 1
+"%ZIG%" cc -O2 -Wall -Wextra -mavx2 -o dist\test_scr_stub.exe tests\test_scr_stub.c || exit /b 1
+dist\test_scr_stub.exe || exit /b 1
+"%ZIG%" cc -O2 -Wall -Wextra -o dist\test_text_stub.exe tests\test_text_stub.c || exit /b 1
+dist\test_text_stub.exe || exit /b 1
 echo [3/4] smoke host
 "%ZIG%" cc -O2 -Wall -Wextra -finput-charset=UTF-8 -municode -o dist\smoke_host.exe tools\smoke_host.c || exit /b 1
 echo [4/4] menu preview

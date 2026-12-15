@@ -120,7 +120,7 @@ typedef struct {
     int double_contract, patrol_pct, event_pct;
     int weapon;   /* 0..DX_WEAPON_MAX */
     int suspicion;              /* [economy] 0..100 */
-    int code_rule, detective;   /* [rules] */
+    int code_rule, detective, map_blips;   /* [rules] */
 } dx_cfg;
 static dx_cfg g_cfg;
 
@@ -336,6 +336,7 @@ static void cfg_load(void) {
     c.suspicion = dx_sus_clamp(ini_i(L"economy", "suspicion", 0));
     c.code_rule = ini_i(L"rules", "code_rule", 1);
     c.detective = ini_i(L"rules", "detective", 1);
+    c.map_blips = ini_i(L"rules", "map_blips", 1);
     if (c.weapon < 0 || c.weapon > DX_WEAPON_MAX) c.weapon = 0;
     c.double_contract = ini_i(L"rules", "double_contract", 1);
     c.patrol_pct = ini_i(L"rules", "patrol_chance", 25);
@@ -418,6 +419,7 @@ static void cfg_save(void) {
     ini_put(L"economy", L"weapon", L"%d", c.weapon);
     ini_put(L"economy", L"suspicion", L"%d", c.suspicion);
     ini_put(L"rules", L"code_rule", L"%d", c.code_rule);
+    ini_put(L"rules", L"map_blips", L"%d", c.map_blips);
     ini_put(L"rules", L"detective", L"%d", c.detective);
     ini_put(L"rules", L"double_contract", L"%d", c.double_contract);
     ini_put(L"rules", L"patrol_chance", L"%d", c.patrol_pct);
@@ -544,12 +546,20 @@ static uint64_t find_base(int attempt) {
 
 /* ------------------------------------------------------------------ hook */
 static void tick(void);
+static const char *volatile g_stage = "idle";
+static volatile LONG64 g_tick_in_at;   /* GetTickCount64 when the running tick began, 0 when idle */
 static void tick_guarded(void) {
     if (InterlockedCompareExchange(&g_tick_busy, 1, 0) != 0) return;
+    g_stage = "tick";
+    InterlockedExchange64(&g_tick_in_at, (LONG64)GetTickCount64());
     tick();
+    InterlockedExchange64(&g_tick_in_at, 0);
+    g_stage = "idle";
     InterlockedExchange(&g_tick_busy, 0);
 }
-static void hook_cb(void) { tick_guarded(); }
+static DWORD g_main_tid;   /* OS thread of the main tick (script hook log) */
+static void scr_diag(void);
+static void hook_cb(void) { if (!g_main_tid) g_main_tid = GetCurrentThreadId(); tick_guarded(); scr_diag(); }
 
 static uint8_t *alloc_near(uint64_t target) {
     SYSTEM_INFO si;
@@ -626,7 +636,7 @@ static int install_hook(void) {
 
 /* ----------------------------------------------------------------- state */
 typedef struct { int kind; uint64_t at; uint64_t ent; dx_vec3 expect; int bag; } dx_probe;
-typedef struct { int on; uint64_t ent; uint32_t id; uint64_t vt; int sin, tier, male, known; char name[24]; dx_vec3 area, last; float stalk; int begged; } dx_case;
+typedef struct { int on; uint64_t ent; uint32_t id; uint64_t vt; int sin, tier, male, known; char name[24]; dx_vec3 area, last; float stalk; int begged; uint64_t g[2]; int held; } dx_case;
 enum { PROBE_NONE, PROBE_TELEPORT, PROBE_SEAT };
 
 static struct {
@@ -1683,6 +1693,7 @@ static void update_clock(void) {
  *   ctx+0x10  int32            must be >= 0 (negative = error path that overwrites args[0])
  * The stub takes the game's script lock itself. Call on the game thread only (from tick). */
 #include "dexter_natives.h"
+#include "dexter_stub.h"
 #define BUILD_TIMESTAMP            0x6AF783D4u   /* 1.0.2.1 */
 #define NH_PLAYER_PED_ID           0x6471F11FF69D8A77ull
 #define NH_SET_PLAYER_WANTED_LEVEL 0x88C97E5E37D82C5Full   /* json name VI_RAISE_PLAYER_WANTED_LEVEL */
@@ -1694,8 +1705,8 @@ static void update_clock(void) {
 /* PandaMart v2 (Leering, MIT) uses these on this same build; shapes from natives.json */
 #define NH_INTERACTION_TARGET      0x3CD0DB1EC11E0857ull   /* 4: player, Entity* out (16 bytes), bool, bool -> BOOL */
 #define NH_TASK_HANDS_UP           0x865806EF0D154CE6ull   /* 7: ped, ms, facing ped, time to face, flags */
-/* No map blips: BLIP_ADD_FOR_COORDS crashed the game (null read inside the native, 2026-12-14) when
-   called from DEXTER's hook, which is not a script thread; PandaMart calls it from a script thread. */
+/* Blip natives crash from this hook (null read inside BLIP_ADD_FOR_COORDS, 2026-12-14): it is not a
+   script thread. Map blips are made on the script-thread hook (install_script_hook). */
 
 typedef struct { uint64_t *args; uint64_t *ret; int32_t argc, pad; } nat_ctx;
 typedef void (*fn_stub_t)(nat_ctx *);
@@ -1751,10 +1762,14 @@ static int nat_call(uint64_t hash, const uint64_t *args, int argc, uint64_t ret[
         }
         return 0;
     }
-    uint64_t a[16] = { 0 };
+    /* VISE (MIT) docs: handlers store results with AVX2 (up to 80 bytes, some aligned): the result buffer
+       must be 32-byte aligned and at least 128 bytes; args are read as 16-byte guids/vectors */
+    _Alignas(32) uint64_t a[32] = { 0 };
+    _Alignas(32) uint64_t res[16] = { 0 };
     if (argc) memcpy(a, args, argc * sizeof(uint64_t));
-    nat_ctx c = { a, ret, argc, 0 };
+    nat_ctx c = { a, res, argc, 0 };
     GAMEFN(fn_stub_t, e->rva)(&c);
+    memcpy(ret, res, 4 * sizeof(uint64_t));
     return 1;
 }
 
@@ -2584,9 +2599,25 @@ static int case_still_there(dx_case *c) {
     return 1;
 }
 
+static int snat(uint64_t hash, const uint64_t *a, int argc, int guid_ptr, const char *what);
+#define NH_SET_ENTITY_AS_NO_LONGER_NEEDED 0xE9D4698BB68E2D07ull   /* 1: entity* */
+
+/* a case's person stays in the world while the case is open: a mission entity (made on the script thread) */
+static void case_hold(dx_case *c) {
+    if (!ent_guid(c->ent, c->g)) { c->held = 0; return; }
+    uint64_t m[4] = { c->g[0], c->g[1], 1, 1 };
+    c->held = snat(NH_SET_ENTITY_AS_MISSION_ENTITY, m, 4, 0, "case person kept (mission entity)");
+}
+static void case_free(dx_case *c) {
+    if (!c->held) return;
+    snat(NH_SET_ENTITY_AS_NO_LONGER_NEEDED, c->g, 2, 1, "case person let go");
+    c->held = 0;
+}
+
 static void case_drop(int i, const char *why) {
     dx_case *c = &S.cases[i];
     dlog("case %d (%s, %s) dropped: %s", i + 1, c->name, dx_sin_name[c->sin], why);
+    case_free(c);
     if (S.case_sel == i) {
         S.case_sel = -1;
         toast(5, S(STR_T_CASE_COLD), c->name);
@@ -2601,6 +2632,65 @@ static int case_owned(uint64_t e) {
 }
 
 /* one new file from the ped pool: a human, alive, not a player, 80-400 m away */
+#define NH_IS_ENTITY_A_MISSION_ENTITY     0xB24B442EEC7E6F09ull   /* 2 -> BOOL */
+#define NH_GET_PED_RELATIONSHIP_GROUP_HASH 0x9D26A0FB82422FB7ull   /* 2 -> Hash */
+
+/* a story person (the girlfriend who follows you, anyone a game script owns, your own group): never a
+   case or the detective. A game script's mission entity, or the player's relationship group. */
+static int story_ped(uint64_t e) {
+    uint64_t g[2], pl[2], r[4];
+    if (!ent_guid(e, g)) return 0;
+    const char *why = NULL;
+    if (nat_call(NH_IS_ENTITY_A_MISSION_ENTITY, g, 2, r) && (r[0] & 0xff)) why = "a game script's mission entity";
+    else if (nat_player(pl)) {
+        uint64_t rp[4];
+        if (nat_call(NH_GET_PED_RELATIONSHIP_GROUP_HASH, g, 2, r) && nat_call(NH_GET_PED_RELATIONSHIP_GROUP_HASH, pl, 2, rp) &&
+            (uint32_t)r[0] && (uint32_t)r[0] == (uint32_t)rp[0])
+            why = "in your relationship group";
+    }
+    if (!why) return 0;
+    static uint64_t seen[16];
+    static int seen_n;
+    int known = 0;
+    for (int i = 0; i < seen_n; i++) if (seen[i] == e) known = 1;
+    if (!known) {
+        if (seen_n < 16) seen[seen_n++] = e;
+        dx_vec3 p = { 0 };
+        dx_ent_pos(rd, e, &p);
+        dlog("story person skipped: ped 0x%llx at (%.1f %.1f %.1f) is %s", (unsigned long long)e, p.x, p.y, p.z, why);
+    }
+    return 1;
+}
+
+#define NH_IS_ENTITY_VISIBLE            0x805BFB3500369134ull   /* 2 -> BOOL */
+#define NH_GET_ENTITY_ALPHA             0xB050D415E44AFE9Dull   /* 2 -> int */
+
+/* a ped that is in the pool but not really there: hidden or see-through (checked only when picking: collision
+   and visibility flicker on far peds, and dropping on them churned the board while driving). Two case
+   people stood still 4 m from the player and nobody was there (2026-12-15). NULL = a real person. */
+static const char *ped_hidden(uint64_t e) {
+    uint64_t g[2], r[4];
+    if (!ent_guid(e, g)) return NULL;
+    if (nat_call(NH_IS_ENTITY_VISIBLE, g, 2, r) && !(r[0] & 0xff)) return "invisible";
+    if (nat_call(NH_GET_ENTITY_ALPHA, g, 2, r) && (int32_t)r[0] >= 0 && (int32_t)r[0] < 10) return "fully see-through";
+    return NULL;
+}
+
+static int hidden_skip(uint64_t e) {
+    const char *why = ped_hidden(e);
+    if (!why) return 0;
+    static uint64_t seen[32];
+    static int seen_n;
+    for (int i = 0; i < seen_n; i++) if (seen[i] == e) return 1;
+    seen[seen_n++ % 32] = e;
+    dx_vec3 p = { 0 };
+    dx_ent_pos(rd, e, &p);
+    dlog("hidden person skipped: ped 0x%llx at (%.1f %.1f %.1f) is %s", (unsigned long long)e, p.x, p.y, p.z, why);
+    return 1;
+}
+
+#define DX_CASE_KEEP_DIST 2000.0f   /* a case stays until you are this far from the person */
+
 static void case_fill(int slot) {
     dx_pool p;
     if (!open_pool(RVA_PED_POOL, &p, "ped")) return;
@@ -2621,6 +2711,7 @@ static void case_fill(int slot) {
         uint64_t e = cand[k];
         cand[k] = cand[--n];
         if (ped_bool(NH_IS_PED_HUMAN, e, 0) != 1 || ped_bool(NH_IS_PED_A_PLAYER, e, 1) != 0 || !ped_alive(rd, e, NULL)) continue;
+        if (story_ped(e) || hidden_skip(e)) continue;
         dx_case *c = &S.cases[slot];
         memset(c, 0, sizeof *c);
         c->ent = e;
@@ -2633,6 +2724,7 @@ static void case_fill(int slot) {
         dx_case_name(rnd(), c->male, c->name, sizeof c->name);
         c->area = dx_case_area(c->last, (float)(rnd() % 1000) / 1000.0f, (float)(rnd() % 1000) / 1000.0f, DX_CASE_AREA * 0.6f);
         c->on = 1;
+        case_hold(c);
         dlog("case %d: %s, %s (tier %d, $%d), ped 0x%llx id %u at (%.1f %.1f %.1f) %.0f m away, area (%.1f %.1f) r %.0f", slot + 1,
              c->name, dx_sin_name[c->sin], c->tier, dx_case_pay[c->tier], (unsigned long long)e, c->id, c->last.x, c->last.y, c->last.z,
              dx_dist(c->last, S.ppos), c->area.x, c->area.y, DX_CASE_AREA);
@@ -2653,6 +2745,7 @@ static void board_update(void) {
         if (!c->on || c->ent == S.target) continue;   /* the target is watched by check_target */
         if (!case_still_there(c)) case_drop(i, "entity gone / slot reused");
         else if (!ped_alive(rd, c->ent, NULL)) case_drop(i, "died (not by you)");
+        else if (dx_dist(c->last, S.ppos) > DX_CASE_KEEP_DIST) case_drop(i, "you left them 2 km behind");
     }
     if (g_ticks < S.board_at) return;
     for (int i = 0; i < DX_CASES; i++)
@@ -2678,12 +2771,12 @@ static void case_select(int i) {
 /* stalking the tracked file's ped, every 6 ticks (0.2 s) */
 /* an identified case ped you walk up to raises their hands once (TASK_HANDS_UP as PandaMart calls it) */
 static void beg_start(dx_case *c) {
-    uint64_t g[2], r[4];
+    uint64_t g[2];
     c->begged = 1;
     if (!ent_guid(c->ent, g)) { dlog("beg %s: no guid", c->name); return; }
     uint64_t a[7] = { g[0], g[1], DX_BEG_MS, 0, 0, 0xFFFFFFFFull, 0 };
-    int ok = nat_call(NH_TASK_HANDS_UP, a, 7, r);
-    dlog("beg %s: TASK_HANDS_UP %d ms at %.1f m ok=%d", c->name, DX_BEG_MS, S.case_ped_dist, ok);
+    int ok = snat(NH_TASK_HANDS_UP, a, 7, 0, "TASK_HANDS_UP (begging)");
+    dlog("beg %s: TASK_HANDS_UP %d ms at %.1f m queued=%d", c->name, DX_BEG_MS, S.case_ped_dist, ok);
     if (ok) toast_front(5, S(STR_T_BEG), c->name);
 }
 
@@ -2729,9 +2822,10 @@ static void code_judge(uint64_t victim) {
         dlog("CODE: guilty - case %d %s (%s, tier %d) closed, bonus %d (stalked %d)", i + 1, c->name, dx_sin_name[c->sin], c->tier, pay,
              c->known);
         toast_front(7, S(STR_T_GUILTY), c->name, pay);
+        case_free(c);
         c->on = 0;
         if (S.case_sel == i) S.case_sel = -1;
-        S.board_at = g_ticks + 20 * 30;
+        S.board_at = g_ticks + 5 * 30;   /* a new file soon after a kill */
         return;
     }
     int open = 0;
@@ -2798,29 +2892,29 @@ static void clean_update(void) {
 
 /* -------------------------------------------------------------- detective */
 static void det_task(void) {
-    uint64_t pl[2], r[4];
+    uint64_t pl[2];
     if (!nat_player(pl)) return;
     if (S.det_in_car) {
         uint64_t a[5] = { S.det_g[0], S.det_g[1], pl[0], pl[1], 0 };
-        nat_call(NH_TASK_VEHICLE_CHASE, a, 5, r);
+        snat(NH_TASK_VEHICLE_CHASE, a, 5, 0, NULL);
     } else {
         uint64_t a[7] = { S.det_g[0], S.det_g[1], pl[0], pl[1], (uint64_t)(uint32_t)-1, fcell(2.0f), fcell(4.0f) };
-        nat_call(NH_TASK_GO_TO_ENTITY, a, 7, r);
+        snat(NH_TASK_GO_TO_ENTITY, a, 7, 0, NULL);
     }
     S.det_task_at = g_ticks + 10 * 30;
 }
 
 static void det_release(const char *why) {
     if (!S.det_on) return;
-    uint64_t r[4];
     uint64_t c[4] = { S.det_g[0], S.det_g[1], 0, 0 };
-    nat_call(NH_CLEAR_PED_TASKS, c, 4, r);
+    snat(NH_CLEAR_PED_TASKS, c, 4, 0, NULL);
     uint64_t b[3] = { S.det_g[0], S.det_g[1], 0 };
-    nat_call(NH_SET_BLOCKING_EVENTS, b, 3, r);
+    snat(NH_SET_BLOCKING_EVENTS, b, 3, 0, NULL);
     if (!S.det_in_car) {
         uint64_t w[4] = { S.det_g[0], S.det_g[1], fcell(0.0f), 0 };
-        nat_call(NH_TASK_WANDER_STANDARD, w, 4, r);
+        snat(NH_TASK_WANDER_STANDARD, w, 4, 0, NULL);
     }
+    snat(NH_SET_ENTITY_AS_NO_LONGER_NEEDED, S.det_g, 2, 1, "detective let go");
     dlog("detective released (%s)", why);
     S.det_on = 0;
     S.det_ent = S.det_ped = 0;
@@ -2859,6 +2953,7 @@ static int det_recruit(void) {
             float d = dx_dist(pos, S.ppos);
             if (d < 40.0f || d > 150.0f) continue;
             if (ped_bool(NH_IS_PED_HUMAN, e, 0) != 1 || ped_bool(NH_IS_PED_A_PLAYER, e, 1) != 0 || !ped_alive(rd, e, NULL)) continue;
+            if (story_ped(e) || hidden_skip(e)) continue;
             if (!ent_guid(e, S.det_g)) continue;
             S.det_ent = S.det_ped = e; S.det_in_car = 0;
             dlog("detective: walker ped 0x%llx at %.0f m", (unsigned long long)e, d);
@@ -2874,11 +2969,10 @@ static void det_start(void) {
         dlog("detective: nobody to recruit (driver 50-200 m or walker 40-150 m) - retry in 20 s");
         return;
     }
-    uint64_t r[4];
     uint64_t m[4] = { S.det_g[0], S.det_g[1], 1, 1 };
-    nat_call(NH_SET_ENTITY_AS_MISSION_ENTITY, m, 4, r);
+    snat(NH_SET_ENTITY_AS_MISSION_ENTITY, m, 4, 0, "detective kept (mission entity)");
     uint64_t b[3] = { S.det_g[0], S.det_g[1], 1 };
-    nat_call(NH_SET_BLOCKING_EVENTS, b, 3, r);
+    snat(NH_SET_BLOCKING_EVENTS, b, 3, 0, "detective ignores events");
     S.det_on = 1;
     S.det_dist = 999;
     memset(&S.det, 0, sizeof S.det);
@@ -3059,6 +3153,529 @@ static void run_action(int a) {
         break;
     default: break;
     }
+}
+
+/* =============================================== script-thread hook
+ * Natives that need a script context (blips, tasks, creating peds) crash when called from the
+ * main hook (blip crash 2026-12-14). Every game script runs inside scrThread_interp (0x03DE2550,
+ * VISE's docs, MIT), reached through a jmp thunk at 0x03DE2540 from ONE callsite, 0x03DE204F
+ * in 0x03DE1F10 (found in game_scarlett_master.exe with tools/find_calls.c). Just before that
+ * call the game makes the thread the current one (TLS slot0+0x1478 = thread). DEXTER patches
+ * that callsite: the stub calls scr_cb(thread) BEFORE the interpreter (after it the frame is
+ * popped), keeps the argument registers, then jumps on to the thunk.
+ * Verified 2026-12-15: a test blip was made, found and removed there. Used for map blips: the
+ * case search areas and the detective (red, follows him). */
+#define RVA_SCR_CALLSITE 0x03DE204Fu
+#define RVA_SCR_THUNK    0x03DE2540u
+#define RVA_SCR_INTERP   0x03DE2550u
+#define NH_SCR_BLIP_ADD_FOR_COORDS 0x09692FFDAAB262ACull   /* 3: style hash, vec3 -> blip */
+#define NH_SCR_REMOVE_BLIP         0xB8555AB50D3C3625ull   /* 1: blip* */
+#define NH_SCR_DOES_BLIP_EXIST     0xBF7F4C4E327D05E8ull   /* 1 -> BOOL */
+#define NH_SCR_THIS_THREAD         0x9410969FAAADA3CBull   /* GET_ID_OF_THIS_THREAD -> int */
+#define SCR_BLIP_STYLE_OBJECTIVE   0x1857A152u
+
+#define NH_SCR_BLIP_ADD_FOR_ENTITY 0x2591839EDC08B3D0ull   /* 8 cells: style, entity guid(2), hash, int, vec3(2), BOOL -> blip */
+#define NH_SCR_BLIP_ADD_MODIFIER   0x40E921D099D2C9B5ull   /* 2: blip, modifier hash */
+#define SCR_BLIP_STYLE_ENTITY      0x811F9939u   /* entity blip style the game's scripts use (cop-blips' finding) */
+#define SCR_BLIP_ENT_HASH          0xEA2BE367u
+#define SCR_BLIP_MOD_RED           0x291894ADu
+#define SCR_BLIP_MOD_BLUE          0x2262B668u   /* case person blips had no modifier and the game dropped them in 2-3 s;
+                                                    the red detective one stayed (2026-12-15) - likely the modifier */
+#define MB_LOST_MAX 6
+
+static volatile LONG g_scr_on, g_scr_busy, g_scr_want, g_scr_max_ms;
+static volatile LONG64 g_scr_calls;
+
+/* ---- script jobs: natives that need a script context (tasks, mission entities), posted by the main
+   tick and run on the pinned script thread, in order. Single producer (main tick), single consumer
+   (script thread). With the script hook off they run directly, as before. */
+#define SJ_N 128
+typedef struct { uint64_t hash; int argc, guid_ptr; uint64_t a[16]; uint64_t buf[2]; const char *what; } sjob;
+static sjob g_sj[SJ_N];
+static volatile LONG g_sj_head, g_sj_tail;
+static int g_sj_full_logged;
+
+static int snat(uint64_t hash, const uint64_t *a, int argc, int guid_ptr, const char *what) {
+    if (argc < 0 || argc > 16) return 0;
+    if (!g_scr_want) {   /* no script hook: the old way */
+        uint64_t r[4], cell[2], args[16];
+        if (argc) memcpy(args, a, (size_t)argc * 8);
+        if (guid_ptr) { cell[0] = a[0]; cell[1] = a[1]; args[0] = (uint64_t)(uintptr_t)cell; argc = 1; }
+        return nat_call(hash, args, argc, r);
+    }
+    LONG h = g_sj_head, t = g_sj_tail;
+    if (h - t >= SJ_N) {
+        if (!g_sj_full_logged++) dlog("script jobs: queue full - %s dropped", what ? what : "job");
+        return 0;
+    }
+    sjob *j = &g_sj[h % SJ_N];
+    j->hash = hash; j->argc = argc; j->guid_ptr = guid_ptr; j->what = what;
+    if (argc) memcpy(j->a, a, (size_t)argc * 8);
+    if (guid_ptr) { j->buf[0] = a[0]; j->buf[1] = a[1]; }
+    MemoryBarrier();
+    InterlockedExchange(&g_sj_head, h + 1);
+    return 1;
+}
+
+/* script thread: run what is queued (at most 24 a visit) */
+static void sj_drain(void) {
+    uint64_t r[4];
+    for (int n = 0; n < 24 && g_sj_tail != g_sj_head; n++) {
+        sjob *j = &g_sj[g_sj_tail % SJ_N];
+        MemoryBarrier();
+        int argc = j->argc;
+        if (j->guid_ptr) { j->a[0] = (uint64_t)(uintptr_t)j->buf; argc = 1; }
+        int ok = nat_call(j->hash, j->a, argc, r);
+        if (j->what) dlog("script job: %s ok=%d", j->what, ok);
+        InterlockedExchange(&g_sj_tail, g_sj_tail + 1);
+    }
+}
+
+
+/* ---- which script thread owns our blips: a blip goes when the script that made it ends, so pin
+   the thread seen the most times (the long-lived ones run every frame since the game started) */
+#define PIN_N 48
+static struct { uint64_t thr; uint32_t hits; uint64_t last; } g_pin_t[PIN_N];
+static struct { uint64_t thr, since, pick_at; int changes; } g_pin;
+
+static void pin_note(uint64_t thr, uint64_t now) {
+    int free_i = -1, old_i = 0;
+    for (int i = 0; i < PIN_N; i++) {
+        if (g_pin_t[i].thr == thr) { g_pin_t[i].hits++; g_pin_t[i].last = now; return; }
+        if (!g_pin_t[i].thr && free_i < 0) free_i = i;
+        if (g_pin_t[i].last < g_pin_t[old_i].last) old_i = i;
+    }
+    int i = free_i >= 0 ? free_i : old_i;   /* full: reuse the one not seen for the longest */
+    g_pin_t[i].thr = thr; g_pin_t[i].hits = 1; g_pin_t[i].last = now;
+}
+
+/* returns 1 when the pinned thread changed (blips of the old one are gone with it) */
+static int pin_pick(uint64_t now) {
+    if (now < g_pin.pick_at) return 0;
+    g_pin.pick_at = now + 2000;
+    for (int i = 0; i < PIN_N; i++)
+        if (g_pin_t[i].thr == g_pin.thr && now - g_pin_t[i].last < 3000) return 0;   /* still alive */
+    int best = -1;
+    for (int i = 0; i < PIN_N; i++)
+        if (g_pin_t[i].thr && now - g_pin_t[i].last < 1000 && (best < 0 || g_pin_t[i].hits > g_pin_t[best].hits)) best = i;
+    if (best < 0 || g_pin_t[best].hits < 200) return 0;   /* wait until a thread has run a while */
+    uint64_t old = g_pin.thr;
+    g_pin.thr = g_pin_t[best].thr;
+    g_pin.since = now;
+    g_pin.changes++;
+    dlog("script hook: blips go on script thread 0x%llx (seen %u times)%s", (unsigned long long)g_pin.thr, g_pin_t[best].hits,
+         old ? " - the last one ended" : "");
+    return old != 0;
+}
+
+/* the context VISE checks: the game's TLS block has this thread as current, a thread id, state running */
+static volatile LONG64 g_scr_fail[6], g_scr_ok;   /* tls, slot, tid, state, vtable */
+static volatile LONG g_scr_slot = -1;             /* the TLS array index of the game's block (PandaMart scans 64) */
+static int scr_ctx(uint64_t thr, uint32_t *tls_tid) {
+    uint64_t tls, slots[64], blk = 0;
+    uint8_t state = 0;
+    uint64_t vt = 0;
+    __asm__ volatile("movq %%gs:0x58, %0" : "=r"(tls));
+    if (!tls || !rd(tls, slots, sizeof slots)) { InterlockedIncrement64(&g_scr_fail[0]); return 0; }
+    LONG k = g_scr_slot;
+    uint64_t cur = 0;
+    if (k >= 0 && slots[k] && rd(slots[k] + 0x1478, &cur, 8) && cur == thr) blk = slots[k];
+    for (int i = 0; !blk && i < 64; i++)   /* the block whose +0x1478 is this thread (set by the caller) */
+        if (slots[i] && rd(slots[i] + 0x1478, &cur, 8) && cur == thr) {
+            blk = slots[i];
+            if (g_scr_slot != i) { InterlockedExchange(&g_scr_slot, i); dlog("script hook: game TLS block is slot %d of the TLS array", i); }
+        }
+    if (!blk) { InterlockedIncrement64(&g_scr_fail[1]); return 0; }
+    if (!rd(blk + 0x1454, tls_tid, 4) || *tls_tid == 0xFFFFFFFFu) { InterlockedIncrement64(&g_scr_fail[2]); return 0; }
+    if (!rd(thr + 0x10, &state, 1) || state != 1) { InterlockedIncrement64(&g_scr_fail[3]); return 0; }
+    if (!rd(thr, &vt, 8) || !g_img_hi || vt < g_img_lo || vt >= g_img_hi) { InterlockedIncrement64(&g_scr_fail[4]); return 0; }
+    InterlockedIncrement64(&g_scr_ok);
+    return 1;
+}
+
+/* ---- blip names: free text through the game's text lookup (VISE's method, MIT; see dexter_stub.h).
+   A label is ours when hash - DX_TEXT_BASE < N; its entry's +8 method hands the game our words.
+   Words of a label never change once published (a game thread may still hold the entry), so a new
+   name gets a new label; at most DX_TEXT_N names per session (then blips stay unnamed). */
+#define RVA_TEXT_FIND        0x037580D0u
+#define NH_SCR_BLIP_SET_TEXT 0xDDBB343E2839E45Eull   /* 2: blip, label hash (_SET_BLIP_LABEL_KEY) */
+#define NH_SCR_SET_BLIP_COORDS 0x1DC2B631B0098B0Aull /* 3: blip, vec3 */
+#define NH_SCR_GET_BLIP_COORDS 0x684259FCDFE3CE68ull /* 1 -> vec3 (2 cells); 0,0,0 when the game has no such blip */
+#define DX_TEXT_BASE 0x44585400u                     /* "DXT": our label hashes */
+#define DX_TEXT_N    256
+
+typedef struct { const void *const *vt; const char *volatile words; } dx_text_entry;
+static int dx_text_get(void *self, int unused, void *record) {
+    (void)unused;
+    const char *w = self ? ((dx_text_entry *)self)->words : NULL;
+    if (!w || !record) return 0;
+    memcpy((uint8_t *)record + 0x18, &w, sizeof w);
+    return 1;
+}
+static int dx_text_other(void *a, int b, void *c) { (void)a; (void)b; (void)c; return 0; }
+static const void *const k_text_vt[6] = { (const void *)dx_text_other, (const void *)dx_text_get, (const void *)dx_text_other,
+                                          (const void *)dx_text_other, (const void *)dx_text_other, (const void *)dx_text_other };
+static dx_text_entry g_txt_e[DX_TEXT_N] __attribute__((aligned(16)));
+static char g_txt_w[DX_TEXT_N][64];
+static uint32_t g_txt_n;
+static uint8_t *g_txt_page;   /* stub page; N lives at +DX_TXT_N_OFF */
+
+/* script thread only: the label for these words (UTF-8), 0 when there is none */
+static uint32_t dx_text_label(const char *words) {
+    if (!g_txt_page || !words || !*words) return 0;
+    for (uint32_t i = 0; i < g_txt_n; i++)
+        if (!strcmp(g_txt_w[i], words)) return DX_TEXT_BASE + i;
+    if (g_txt_n >= DX_TEXT_N) return 0;
+    uint32_t i = g_txt_n;
+    snprintf(g_txt_w[i], sizeof g_txt_w[i], "%s", words);
+    g_txt_e[i].vt = k_text_vt;
+    g_txt_e[i].words = g_txt_w[i];
+    MemoryBarrier();
+    g_txt_n = i + 1;
+    InterlockedExchange((volatile LONG *)(g_txt_page + DX_TXT_N_OFF), (LONG)g_txt_n);   /* publish to the stub */
+    return DX_TEXT_BASE + i;
+}
+
+static int install_text_hook(void) {
+    if (!GetPrivateProfileIntW(L"debug", L"text_hook", 1, g_ini)) { dlog("text hook: off in the ini ([debug] text_hook=0) - blips unnamed"); return 0; }
+    uint64_t fn = g_base + RVA_TEXT_FIND;
+    static const uint8_t pro[16] = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78 };
+    uint8_t b[16];
+    if (!rd(fn, b, 16) || memcmp(b, pro, 16)) {
+        dlog("text hook: text lookup 0x%x reads %02X %02X %02X %02X %02X, not the expected prologue (another mod?) - blips unnamed",
+             RVA_TEXT_FIND, b[0], b[1], b[2], b[3], b[4]);
+        return 0;
+    }
+    if (fn & 7) { dlog("text hook: text lookup not 8-byte aligned - blips unnamed"); return 0; }
+    uint8_t *pg = alloc_near(fn);   /* RWX: the stub reads N from this page */
+    if (!pg) { dlog("text hook: no free page within 2GB - blips unnamed"); return 0; }
+    int64_t rel = (int64_t)(uintptr_t)pg - (int64_t)(fn + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) { VirtualFree(pg, 0, MEM_RELEASE); dlog("text hook: stub out of range"); return 0; }
+    int n = dx_text_stub_build(pg, b, fn + 8, (uint64_t)(uintptr_t)g_txt_e, DX_TEXT_BASE);
+    if (!n) { VirtualFree(pg, 0, MEM_RELEASE); dlog("text hook: stub too long"); return 0; }
+    FlushInstructionCache(GetCurrentProcess(), pg, DX_TXT_PAGE_USED);
+    g_txt_page = pg;
+    /* one atomic 8-byte write: jmp rel32 to the stub + the 3 original bytes after it (never run) */
+    uint8_t nb[8];
+    int32_t r32 = (int32_t)rel;
+    nb[0] = 0xE9; memcpy(nb + 1, &r32, 4); nb[5] = b[5]; nb[6] = b[6]; nb[7] = b[7];
+    DWORD old;
+    if (!VirtualProtect((void *)(uintptr_t)fn, 8, PAGE_EXECUTE_READWRITE, &old)) { dlog("text hook: VirtualProtect failed %lu", GetLastError()); g_txt_page = NULL; return 0; }
+    LONG64 v;
+    memcpy(&v, nb, 8);
+    InterlockedExchange64((volatile LONG64 *)(uintptr_t)fn, v);
+    VirtualProtect((void *)(uintptr_t)fn, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)fn, 8);
+    mem_cache_reset();
+    uint8_t chk[8];
+    rd(fn, chk, 8);
+    dlog("text hook: installed at 0x%x -> stub 0x%llx (%d bytes) readback_ok=%d; labels 0x%x.. for blip names", RVA_TEXT_FIND,
+         (unsigned long long)(uintptr_t)pg, n, !memcmp(chk, nb, 8), DX_TEXT_BASE);
+    return 1;
+}
+
+static void utf8_of(const wchar_t *w, char *out, int n) {
+    out[0] = 0;
+    if (w && !WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL)) out[0] = 0;
+}
+
+/* ---- map blips: the main tick says what should be on the map, the script thread makes it so */
+enum { MB_CASE0, MB_DET = MB_CASE0 + DX_CASES, MB_N };
+static const char *const k_mb_name[MB_N] = { "case1", "case2", "case3", "detective" };
+typedef struct { int want, ent, red, area; uint32_t key; dx_vec3 p; uint64_t g[2]; char text[48]; } mb_want;
+static struct { volatile LONG lock; mb_want w[MB_N]; } g_mbw;                     /* written by the main tick */
+static struct { uint32_t h, key, label; int fails, ent; uint64_t check_at; dx_vec3 pos; } g_mb[MB_N];
+static int g_ent_diag, g_ent_gone, g_mv_logged;   /* script thread only */
+/* case blips are points that follow the person: the game dropped entity blips on case people within
+   3 s, with and without a colour modifier (2026-12-15), while the detective's stayed */
+static int g_case_pts = 1;
+static int g_mb_lost, g_mb_off, g_ent_state;   /* g_ent_state: ini [debug] entity_blip_state 0 new, 1 trying, 2 ok */
+
+static void ent_state_put(int st) {
+    wchar_t v[8];
+    _snwprintf(v, 8, L"%d", st);
+    WritePrivateProfileStringW(L"debug", L"entity_blip_state", v, g_ini);
+    g_ent_state = st;
+}
+
+/* main tick, once a second */
+static void mb_publish(void) {
+    if (!g_scr_on || g_ticks % 30) return;
+    static int seen_changes;
+    if (g_pin.changes != seen_changes) {   /* the old owner ended: its mission entities went loose */
+        if (seen_changes) {
+            dlog("script thread changed: keeping the case people and the detective again");
+            for (int k = 0; k < DX_CASES; k++) if (S.cases[k].on && S.cases[k].held) case_hold(&S.cases[k]);
+            if (S.det_on) {
+                uint64_t m[4] = { S.det_g[0], S.det_g[1], 1, 1 };
+                snat(NH_SET_ENTITY_AS_MISSION_ENTITY, m, 4, 0, "detective kept again");
+                det_task();
+            }
+        }
+        seen_changes = g_pin.changes;
+    }
+    mb_want w[MB_N];
+    memset(w, 0, sizeof w);
+    if (g_cfg.map_blips) {
+        for (int k = 0; k < DX_CASES; k++) {
+            dx_case *c = &S.cases[k];
+            if (!g_cfg.code_rule || !c->on) continue;
+            w[MB_CASE0 + k].want = 1;
+            w[MB_CASE0 + k].p = c->area;
+            snprintf(w[MB_CASE0 + k].text, sizeof w[MB_CASE0 + k].text, "%s", c->name);
+            /* on the person (follows them); the search area only when the guid cannot be had */
+            dx_vec3 cp;
+            int there = case_still_there(c), posok = there && dx_ent_pos(rd, c->ent, &cp);
+            if (g_case_pts && posok) {   /* fallback: a point that moves every 10 m */
+                w[MB_CASE0 + k].p = cp;
+                w[MB_CASE0 + k].key = c->id * 31u + 2u;
+            } else if (!g_case_pts && there && ent_guid(c->ent, w[MB_CASE0 + k].g)) {
+                w[MB_CASE0 + k].ent = 1;
+                w[MB_CASE0 + k].key = c->id * 31u + 0x80000000u;
+            } else {
+                w[MB_CASE0 + k].area = 1;
+                w[MB_CASE0 + k].key = c->id * 31u + (uint32_t)(int32_t)(c->area.x / 10.0f) * 7u + (uint32_t)(int32_t)(c->area.y / 10.0f) + 1u;
+                static uint32_t warned[DX_CASES];
+                if (warned[k] != c->id) {
+                    warned[k] = c->id;
+                    dlog("blip case%d (%s): on the search area, not the person (person %s)", k + 1, c->name,
+                         !there ? "not where it was (id/vtable/position check failed)" : "position unreadable");
+                }
+            }
+        }
+        if (S.det_on && (S.det_g[0] || S.det_g[1])) {
+            mb_want *d = &w[MB_DET];
+            d->want = 1; d->ent = 1; d->red = 1;
+            utf8_of(S(STR_L_DETECTIVE), d->text, (int)sizeof d->text);
+            d->g[0] = S.det_g[0]; d->g[1] = S.det_g[1];
+            d->key = (uint32_t)(S.det_g[0] ^ S.det_g[0] >> 32 ^ S.det_g[1]) | 1u;
+        }
+    }
+    while (InterlockedCompareExchange(&g_mbw.lock, 1, 0) != 0) YieldProcessor();
+    memcpy(g_mbw.w, w, sizeof w);
+    InterlockedExchange(&g_mbw.lock, 0);
+    if (g_ticks % (30 * 30)) return;   /* every 30 s: where each case marker is, where its person is */
+    for (int k = 0; k < DX_CASES; k++) {
+        dx_case *c = &S.cases[k];
+        if (!w[k].want) continue;
+        dx_vec3 pp = { 0 };
+        int pok = dx_ent_pos(rd, c->ent, &pp);
+        dx_vec3 bp = g_mb[k].pos;   /* read without a lock: only a log line */
+        dlog("blip case%d %s (%s): marker %s at (%.0f %.0f), person %s(%.0f %.0f), %.0f m apart, %.0f m from you", k + 1, c->name,
+             g_mb[k].h ? "up" : "NOT MADE", w[k].area ? "search area" : "follows the person", bp.x, bp.y, pok ? "" : "UNREADABLE ",
+             pp.x, pp.y, pok ? dx_dist(bp, pp) : -1.0f, pok ? dx_dist(pp, S.ppos) : -1.0f);
+    }
+}
+
+static void mb_remove(int k, const char *why) {
+    if (!g_mb[k].h) return;
+    uint64_t cell[2] = { g_mb[k].h, 0 }, r[4];
+    uint64_t a = (uint64_t)(uintptr_t)cell;
+    int ok = nat_call(NH_SCR_REMOVE_BLIP, &a, 1, r);
+    dlog("blip %s 0x%x removed (%s) ok=%d", k_mb_name[k], g_mb[k].h, why, ok);
+    g_mb[k].h = 0;
+    g_mb[k].label = 0;
+}
+
+static void mb_make(int k, const mb_want *w, uint64_t now) {
+    uint64_t r[4] = { 0 };
+    uint32_t h = 0;
+    if (w->ent && g_ent_state == 1 && !w->p.x && !w->p.y) return;   /* entity blips off (crash guard) and no point to fall back to */
+    if (w->ent && g_ent_state != 1) {
+        int first = g_ent_state == 0;
+        if (first) ent_state_put(1);   /* crash guard, written before the call */
+        uint64_t a[8] = { SCR_BLIP_STYLE_ENTITY, w->g[0], w->g[1], SCR_BLIP_ENT_HASH, 0, 0, 0, 1 };
+        if (nat_call(NH_SCR_BLIP_ADD_FOR_ENTITY, a, 8, r)) h = (uint32_t)r[0];
+        if (h) {
+            uint64_t m[2] = { h, w->red ? SCR_BLIP_MOD_RED : SCR_BLIP_MOD_BLUE };
+            nat_call(NH_SCR_BLIP_ADD_MODIFIER, m, 2, r);
+        }
+        if (first) ent_state_put(2);   /* returned: the call shape is safe */
+    } else {
+        uint32_t x, y, z;
+        memcpy(&x, &w->p.x, 4); memcpy(&y, &w->p.y, 4); memcpy(&z, &w->p.z, 4);
+        uint64_t a[3] = { SCR_BLIP_STYLE_OBJECTIVE, x | (uint64_t)y << 32, z };
+        if (nat_call(NH_SCR_BLIP_ADD_FOR_COORDS, a, 3, r)) h = (uint32_t)r[0];
+    }
+    g_mb[k].h = h;
+    g_mb[k].pos = w->p;
+    g_mb[k].ent = w->ent && g_ent_state != 1;
+    g_mb[k].key = w->key;
+    g_mb[k].label = 0;
+    g_mb[k].check_at = now + 2000;
+    if (!h) {
+        g_mb[k].fails++;
+        dlog("blip %s: not made, try %d%s", k_mb_name[k], g_mb[k].fails, g_mb[k].fails >= 3 ? " - given up" : "");
+        return;
+    }
+    if (w->ent && g_ent_state != 1) dlog("blip %s 0x%x made on the entity (%s)", k_mb_name[k], h, w->red ? "red" : "blue");
+    else dlog("blip %s 0x%x made at (%.1f %.1f %.1f)", k_mb_name[k], h, w->p.x, w->p.y, w->p.z);
+}
+
+static void mb_sync(uint64_t now) {
+    mb_want w[MB_N];
+    if (InterlockedCompareExchange(&g_mbw.lock, 1, 0) != 0) return;   /* the main tick is writing: next time */
+    memcpy(w, g_mbw.w, sizeof w);
+    InterlockedExchange(&g_mbw.lock, 0);
+    uint64_t r[4];
+    for (int k = 0; k < MB_N; k++) {
+        if (g_mb[k].h && (!w[k].want || w[k].key != g_mb[k].key || g_mb_off))
+            mb_remove(k, !w[k].want ? "not needed" : g_mb_off ? "blips off" : "moved / new");
+        if (!w[k].want) { g_mb[k].fails = 0; continue; }
+        if (g_mb_off) continue;
+        /* entity blips: DOES_BLIP_EXIST / GET_BLIP_COORDS called them gone 2 s after they were made
+           (2026-12-15, 6 in a row, while the person was still there) - no check; they go when the case does */
+        if (g_mb[k].h && g_mb[k].ent) {
+            if (now >= g_mb[k].check_at + 3000) {
+                g_mb[k].check_at = now + 5000;
+                uint64_t a = g_mb[k].h, rc[4] = { 0 }, re[4] = { 0 };
+                if (nat_call(NH_SCR_GET_BLIP_COORDS, &a, 1, rc) && !rc[0] && !rc[1] && nat_call(NH_SCR_DOES_BLIP_EXIST, &a, 1, re) && !(re[0] & 0xff)) {
+                    dlog("blip %s 0x%x (entity) dropped by the game (%d)", k_mb_name[k], g_mb[k].h, g_ent_gone + 1);
+                    g_mb[k].h = 0;
+                    if (k != MB_DET && ++g_ent_gone >= 2 && !g_case_pts) { g_case_pts = 1; dlog("blips: the game drops case person blips - case blips are points that follow the person now"); }
+                    continue;
+                }
+            }
+            if (!g_ent_diag && now >= g_mb[k].check_at + 1000) {
+                uint64_t a = g_mb[k].h, rc[4] = { 0 }, re[4] = { 0 };
+                int okc = nat_call(NH_SCR_GET_BLIP_COORDS, &a, 1, rc), oke = nat_call(NH_SCR_DOES_BLIP_EXIST, &a, 1, re);
+                dlog("blip %s 0x%x (entity) 3 s later: GET_BLIP_COORDS ok=%d 0x%llx 0x%llx, DOES_BLIP_EXIST ok=%d %d - not acted on",
+                     k_mb_name[k], g_mb[k].h, okc, (unsigned long long)rc[0], (unsigned long long)rc[1], oke, (int)(re[0] & 0xff));
+                g_ent_diag = 1;
+            }
+        } else if (g_mb[k].h && now >= g_mb[k].check_at) {
+            g_mb[k].check_at = now + 5000;
+            uint64_t a = g_mb[k].h;
+            int alive = nat_call(NH_SCR_GET_BLIP_COORDS, &a, 1, r) && (r[0] || r[1]);
+            if (!alive && nat_call(NH_SCR_DOES_BLIP_EXIST, &a, 1, r) && !(r[0] & 0xff)) {
+                g_mb_lost++;
+                dlog("blip %s 0x%x is gone (%d of %d)", k_mb_name[k], g_mb[k].h, g_mb_lost, MB_LOST_MAX);
+                g_mb[k].h = 0;
+                if (g_mb_lost >= MB_LOST_MAX) { g_mb_off = 1; dlog("blips: %d vanished - map blips off until restart", g_mb_lost); continue; }
+            }
+        }
+        if (!g_mb[k].h && g_mb[k].fails < 3) mb_make(k, &w[k], now);
+        else if (g_mb[k].h && !g_mb[k].ent && dx_dist(w[k].p, g_mb[k].pos) > 5.0f) {   /* a point that follows someone: move it */
+            uint32_t x, y, z;
+            memcpy(&x, &w[k].p.x, 4); memcpy(&y, &w[k].p.y, 4); memcpy(&z, &w[k].p.z, 4);
+            uint64_t a[3] = { g_mb[k].h, x | (uint64_t)y << 32, z };
+            int ok = nat_call(NH_SCR_SET_BLIP_COORDS, a, 3, r);
+            if (ok) g_mb[k].pos = w[k].p;
+            if (!g_mv_logged++) dlog("blip %s 0x%x moved with SET_BLIP_COORDS to (%.1f %.1f %.1f) ok=%d", k_mb_name[k], g_mb[k].h, w[k].p.x, w[k].p.y, w[k].p.z, ok);
+        }
+        if (g_mb[k].h) {   /* the name: set once per blip, again when it changes */
+            uint32_t lh = dx_text_label(w[k].text);
+            if (lh && lh != g_mb[k].label) {
+                uint64_t a[2] = { g_mb[k].h, lh };
+                int ok = nat_call(NH_SCR_BLIP_SET_TEXT, a, 2, r);
+                g_mb[k].label = lh;
+                dlog("blip %s 0x%x named \"%s\" (label 0x%x) ok=%d", k_mb_name[k], g_mb[k].h, w[k].text, lh, ok);
+            }
+        }
+    }
+}
+
+static struct { int logged, bad; uint64_t next; } g_scr;
+
+static void scr_work(uint64_t thr) {
+    uint64_t now = GetTickCount64();
+    pin_note(thr, now);
+    if (pin_pick(now))   /* the old owner ended: its blips went with it */
+        for (int k = 0; k < MB_N; k++) g_mb[k].h = 0;
+    if (thr != g_pin.thr || !g_nat_ready || !natives()) return;
+    if (g_sj_tail == g_sj_head && now < g_scr.next) return;
+    uint32_t ttid = 0;
+    if (!scr_ctx(thr, &ttid)) {   /* a pinned thread that never has the context: drop it, pick another */
+        if (++g_scr.bad >= 20) {
+            dlog("script hook: thread 0x%llx has no script context - picking another", (unsigned long long)thr);
+            for (int i = 0; i < PIN_N; i++) if (g_pin_t[i].thr == thr) g_pin_t[i].hits = 0;
+            g_pin.thr = 0; g_pin.pick_at = 0; g_scr.bad = 0;
+        }
+        return;
+    }
+    g_scr.bad = 0;
+    if (!g_scr.logged) {
+        uint64_t vt = 0;
+        rd(thr, &vt, 8);
+        dlog("script hook: working on thread 0x%llx (vtable rva 0x%llx, os thread %u), interp calls so far %lld",
+             (unsigned long long)thr, (unsigned long long)(vt - g_base), ttid, (long long)g_scr_calls);
+        g_scr.logged = 1;
+    }
+    sj_drain();
+    if (now >= g_scr.next) { g_scr.next = now + 500; mb_sync(now); }
+}
+
+/* main tick, every 2 min while the script hook is on: what the hook saw */
+static void scr_diag(void) {
+    static uint64_t next;
+    uint64_t now = GetTickCount64();
+    if (!g_scr_on || now < next) return;
+    next = now + 120000;
+    dlog("script hook: %lld interp calls, context ok %lld, failed: tls %lld, no block %lld, tid %lld, state %lld, vtable %lld; "
+         "pinned 0x%llx (changes %d), blips lost %d%s, slowest callback %ld ms",
+         (long long)g_scr_calls, (long long)g_scr_ok, (long long)g_scr_fail[0], (long long)g_scr_fail[1], (long long)g_scr_fail[2],
+         (long long)g_scr_fail[3], (long long)g_scr_fail[4], (unsigned long long)g_pin.thr, g_pin.changes, g_mb_lost,
+         g_mb_off ? " (off)" : "", (long)g_scr_max_ms);
+}
+
+/* runs for every script the game runs, every frame */
+static void scr_cb(uint64_t thr) {
+    InterlockedIncrement64(&g_scr_calls);
+    if (!g_scr_want || g_quit) return;
+    if (InterlockedCompareExchange(&g_scr_busy, 1, 0) != 0) return;
+    uint64_t t0 = GetTickCount64();
+    scr_work(thr);
+    uint64_t dt = GetTickCount64() - t0;
+    if (dt > (uint64_t)g_scr_max_ms) g_scr_max_ms = (LONG)dt;
+    InterlockedExchange(&g_scr_busy, 0);
+}
+
+static int install_script_hook(void) {
+    g_ent_state = (int)GetPrivateProfileIntW(L"debug", L"entity_blip_state", 0, g_ini);
+    if (g_ent_state == 1) dlog("script hook: the game died during the first detective blip once - detective blips stay off ([debug] entity_blip_state=0 to retry)");
+    int mode = (int)GetPrivateProfileIntW(L"debug", L"script_hook", 1, g_ini);   /* 0 off, 1 callback, 2 pass-through test */
+    if (!mode) { dlog("script hook: off in the ini ([debug] script_hook=0)"); return 0; }
+    uint64_t cs = g_base + RVA_SCR_CALLSITE, thunk = g_base + RVA_SCR_THUNK;
+    uint8_t b[5], t[5];
+    static const uint8_t want_cs[5] = { 0xE8, 0xEC, 0x04, 0x00, 0x00 }, want_thunk[5] = { 0xE9, 0x0B, 0x00, 0x00, 0x00 };
+    if (!rd(cs, b, 5) || memcmp(b, want_cs, 5)) {
+        dlog("script hook: callsite 0x%x reads %02X %02X %02X %02X %02X, expected E8 EC 04 00 00 (another mod?) - not patching",
+             RVA_SCR_CALLSITE, b[0], b[1], b[2], b[3], b[4]);
+        return 0;
+    }
+    if (!rd(thunk, t, 5) || memcmp(t, want_thunk, 5)) { dlog("script hook: thunk 0x%x is not jmp interp - not patching", RVA_SCR_THUNK); return 0; }
+    uint8_t *st = alloc_near(cs);
+    if (!st) { dlog("script hook: no free page within 2GB"); return 0; }
+    int64_t srel = (int64_t)(uintptr_t)st - (int64_t)(cs + 5);
+    if (srel < INT32_MIN || srel > INT32_MAX) { VirtualFree(st, 0, MEM_RELEASE); dlog("script hook: stub out of range"); return 0; }
+    uint8_t code[160];
+    int o = dx_scr_stub_build(code, (uint64_t)(uintptr_t)&scr_cb, thunk);   /* transparent stub, src/dexter_stub.h */
+    if (mode == 2) {   /* jmp [rip+0] thunk: no callback, every register untouched */
+        o = 0;
+        code[o++] = 0xFF; code[o++] = 0x25; code[o++] = 0; code[o++] = 0; code[o++] = 0; code[o++] = 0;
+        memcpy(code + o, &thunk, 8); o += 8;
+    }
+    memcpy(st, code, o);
+    DWORD old;
+    VirtualProtect(st, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), st, o);
+    if (!VirtualProtect((void *)(uintptr_t)cs, 5, PAGE_EXECUTE_READWRITE, &old)) { dlog("script hook: VirtualProtect failed %lu", GetLastError()); return 0; }
+    int32_t r32 = (int32_t)srel;
+    memcpy((void *)(uintptr_t)(cs + 1), &r32, 4);
+    VirtualProtect((void *)(uintptr_t)cs, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)cs, 5);
+    mem_cache_reset();
+    uint8_t chk[5];
+    rd(cs, chk, 5);
+    int32_t back;
+    memcpy(&back, chk + 1, 4);
+    InterlockedExchange(&g_scr_on, mode == 1);
+    InterlockedExchange(&g_scr_want, mode == 1);
+    dlog(mode == 2 ? "script hook: PASS-THROUGH test mode - the callsite only jumps to the original, no callback" : "script hook: transparent stub (%d bytes, keeps rax r10 r11 rflags ymm0-5)", o);
+    dlog("script hook: installed at callsite 0x%x -> stub 0x%llx -> thunk 0x%x (interp 0x%x) readback_ok=%d, map blips %d",
+         RVA_SCR_CALLSITE, (unsigned long long)(uintptr_t)st, RVA_SCR_THUNK, RVA_SCR_INTERP,
+         chk[0] == 0xE8 && cs + 5 + (int64_t)back == (uint64_t)(uintptr_t)st, g_cfg.map_blips);
+    return 1;
 }
 
 /* ---------------------------------------------------------------- probes */
@@ -3282,7 +3899,7 @@ static void tick(void) {
         }
         if (g_ticks % 15 == 0) update_witnesses();
         if (g_ticks % 30 == 0) update_clock();
-        cycle_update();
+        g_stage = "cycle_update"; cycle_update();
         if (g_ticks % 15 == 0) {
             S.wanted_cur = wanted_now();
             S.wanted_score = g_nat_ready ? nat_player_int(NH_GET_WANTED_SCORE, -1) : -1;
@@ -3296,14 +3913,15 @@ static void tick(void) {
         track_bags();
         update_bags();
         bags_check_attach();
-        patrol_update();
-        bribe_update();
-        flee_update();
-        board_update();
-        stalk_update();
-        clean_update();
-        det_update();
-        look_update();
+        g_stage = "patrol_update"; patrol_update();
+        g_stage = "bribe_update"; bribe_update();
+        g_stage = "flee_update"; flee_update();
+        g_stage = "board_update"; board_update();
+        g_stage = "stalk_update"; stalk_update();
+        g_stage = "clean_update"; clean_update();
+        g_stage = "det_update"; det_update();
+        g_stage = "look_update"; look_update();
+        g_stage = "mb_publish"; mb_publish();
         if (g_cfg.hud_on || g_menu_open || S.case_sel >= 0 || S.blood_spot || S.blood_trunk || S.det_on) update_camera();
         run_probes();
     }
@@ -3403,6 +4021,28 @@ static void menu_activate(int action) {
         return;
     }
     if (action != DX_A_NONE) InterlockedExchange(&g_pending_action, action);
+}
+
+/* stall watchdog: the game kills itself when a frame stalls 30 s (2026-12-15 crash). If our tick
+   or a script callback is the one stuck, say where, 5 s and every 5 s after. */
+static DWORD WINAPI stall_thread(LPVOID unused) {
+    (void)unused;
+    uint64_t last_calls = 0, quiet_since = 0;
+    while (!g_quit) {
+        Sleep(1000);
+        uint64_t now = GetTickCount64(), in = (uint64_t)g_tick_in_at;
+        if (in && now - in >= 5000 && (now - in) / 1000 % 5 == 0)
+            dlog("STALL: dexter tick running for %llu s, stage %s (script callback busy=%ld)", (unsigned long long)((now - in) / 1000),
+                 g_stage, (long)g_scr_busy);
+        if (g_scr_on) {
+            uint64_t c = (uint64_t)g_scr_calls;
+            if (c != last_calls) { last_calls = c; quiet_since = now; }
+            else if (quiet_since && now - quiet_since >= 5000 && (now - quiet_since) / 1000 % 5 == 0)
+                dlog("STALL: no script interp call for %llu s (calls %llu, callback busy=%ld, dexter tick %s)",
+                     (unsigned long long)((now - quiet_since) / 1000), (unsigned long long)c, (long)g_scr_busy, in ? g_stage : "idle");
+        }
+    }
+    return 0;
 }
 
 static DWORD WINAPI overlay_thread(LPVOID unused) {
@@ -3628,6 +4268,7 @@ static DWORD WINAPI init_thread(LPVOID unused) {
     publish();
     CloseHandle(CreateThread(NULL, 0, overlay_thread, NULL, 0, NULL));
     CloseHandle(CreateThread(NULL, 0, fallback_thread, NULL, 0, NULL));
+    CloseHandle(CreateThread(NULL, 0, stall_thread, NULL, 0, NULL));
 
     uint64_t b = 0;
     for (int attempt = 1; attempt <= 300 && !g_quit; attempt++) {  /* 10 minutes */
@@ -3649,6 +4290,7 @@ static DWORD WINAPI init_thread(LPVOID unused) {
         InterlockedExchange(&g_native_state, DX_NATIVE_HOOKED);
         InterlockedExchange(&g_hooked, 1);
         dlog("native mode: hooked, ticking on the game thread");
+        if (install_script_hook()) install_text_hook();
         nat_build();
         CloseHandle(CreateThread(NULL, 0, clock_thread, NULL, 0, NULL));
     } else {
@@ -3674,10 +4316,16 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         _snwprintf(g_ini, MAX_PATH, L"%lsdexter.ini", dir);
         _snwprintf(g_logpath, MAX_PATH, L"%lsdexter.log", dir);
         _snwprintf(g_histpath, MAX_PATH, L"%lsdexter_history.txt", dir);
-        {   /* keep the last run's log: a crash and a restart must not wipe it */
-            wchar_t prev[MAX_PATH];
-            _snwprintf(prev, MAX_PATH, L"%lsdexter.prev.log", dir);
-            MoveFileExW(g_logpath, prev, MOVEFILE_REPLACE_EXISTING);
+        {   /* keep the last 3 runs' logs: the launcher starts the game twice, a crash and a restart must not wipe a session */
+            wchar_t a[MAX_PATH], b[MAX_PATH];
+            static const wchar_t *const gen[3] = { L"dexter.prev.log", L"dexter.prev2.log", L"dexter.prev3.log" };
+            for (int i = 2; i > 0; i--) {
+                _snwprintf(a, MAX_PATH, L"%ls%ls", dir, gen[i - 1]);
+                _snwprintf(b, MAX_PATH, L"%ls%ls", dir, gen[i]);
+                MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING);
+            }
+            _snwprintf(a, MAX_PATH, L"%ls%ls", dir, gen[0]);
+            MoveFileExW(g_logpath, a, MOVEFILE_REPLACE_EXISTING);
         }
         g_log = _wfopen(g_logpath, L"w");
         dlog("DEXTER %s loaded, pid=%lu, host module=0x%llx", DX_VERSION_A, GetCurrentProcessId(),

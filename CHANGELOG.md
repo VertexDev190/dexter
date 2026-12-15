@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.1-beta — 2026-12-15
+
+### Map blips and the detective fixed
+
+- **Map blips are back.** Each open case file's person has a **named marker that follows them** (name, e.g. "Rosa Pruitt"); if the person cannot be found the marker sits on the search circle. The **detective shows as a red blip** that follows him. Turn them off with `[rules] map_blips=0`.
+- **Why the detective walked away.** The detective's tasks (go to you / chase you), his mission-entity claim and the begging hands-up need a game script context. They now run on the game's script thread, in order, so the detective closes in instead of drifting off. Begging works for the same reason.
+- **Case people stay put.** Case people are mission entities while the case is open, so the game no longer despawns them and the board stops churning. The file is dropped when you are 2 km from the person, or they die or vanish.
+- **Invisible or see-through people** are never picked as a case or the detective.
+- **Story people** (anyone a game script owns, e.g. the girlfriend who follows you at the start, or your relationship group) are never a case or the detective.
+- After a guilty kill a new file comes in about 5 s.
+- Emergency switches in the ini: `[debug] script_hook=0` (off), `[debug] text_hook=0` (blips stay unnamed), `[debug] entity_blip_state` (turns the detective blip off if the game ever dies on its first one).
+- A stall watchdog writes to the log where DEXTER was if the game stops making frames.
+
 ## 0.10.0-beta — 2026-12-14
 
 ### The Code, stalking, blood, detective

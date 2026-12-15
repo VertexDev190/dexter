@@ -3,7 +3,7 @@
 DEXTER turns the city into a night-shift job: pick a target, make it quiet, and get rid of every trace before the clock runs out.
 Clean work pays, sloppy work brings witnesses and police, and the money goes into the DEXTER MARKET.
 
-> Version **0.10.0-beta**. Menus in English and Turkish. [Release notes](https://github.com/VertexDev190/dexter/releases/tag/v0.10.0-beta) · [Changelog](CHANGELOG.md)
+> Version **0.10.1-beta**. Menus in English and Turkish. [Release notes](https://github.com/VertexDev190/dexter/releases/tag/v0.10.1-beta) · [Changelog](CHANGELOG.md)
 
 ## Requirements
 
@@ -60,10 +60,15 @@ Witnesses who see you within 20 m call the police, so work at night and keep you
 - **Blood.** SHRED leaves blood at the scene, the first trunk load leaves blood in the trunk. Press J next to it for 4 s to clean. Blood still there when the job ends costs $150 and suspicion each.
 - **Suspicion and the detective.** Witnesses, late jobs, innocents and blood raise suspicion (0–100); clean jobs lower it. At 100 a detective tails your next job. Stay 200 m away for 20 s to lose him. If he is within 8 m for 3 s while you carry evidence, the job burns: −$1000 and the police.
 - **Begging, police look away.** An identified suspect raises their hands and begs when you walk up to them. Market: **Police look away** ($2500) keeps your wanted level at 0 for 5 minutes; not while you are wanted. K picks the person the game says you are aiming at, if any.
+- **Map blips.** Each open case file shows a named marker that follows the person (the search area only if the person cannot be found), and the detective shows as a red blip that follows him. They are made on a game script thread (see Credits); `[rules] map_blips=0` in the ini turns them off.
 
 ## Credits
 
 The aim target, the hands-up task and the 5-minute police look-away follow what [PandaMart](https://github.com/Leering/PandaMart) (Leering, MIT licence) found on this same game build: native addresses and argument shapes. No PandaMart code is copied; DEXTER's C is written anew.
+
+The script-thread hook uses what [VISE](https://github.com/letilav0/VISE) (MIT licence) documented: scrThread_interp, its caller, the script-thread TLS fields and the native result buffer size, and how to give a blip free text through the game's text lookup. No VISE code is copied.
+
+The red entity blip uses the blip style and modifier hashes that [cop-blips](https://github.com/PhialsBasement/cop-blips) found; none of its code is used.
 
 ## Screenshots
 
@@ -128,6 +133,7 @@ Hepsi `dexter.ini` içindeki `[keys]` bölümünden değiştirilebilir.
 - **Kan:** SHRED olay yerinde, ilk bagaj yüklemesi bagajda kan bırakır. Yanında 4 sn J ile temizle. İş bittiğinde kalan her iz −$150 ve şüphe.
 - **Şüphe ve dedektif:** Şüphe 100 olunca sıradaki işte bir dedektif peşine düşer. 20 sn boyunca 200 m uzak dur, ekersin. Kanıt üzerindeyken 8 m'de 3 sn yakalarsa iş yanar: −$1000 ve polis.
 - **Yalvarma, polis görmezden gelsin:** Tanınmış şüpheli yanına gelince ellerini kaldırıp yalvarır. Market: **Polis görmezden gelsin** ($2500) 5 dakika aranma seviyeni 0 tutar; aranırken alınamaz. K, oyunun nişan aldığın kişi dediği kişiyi seçer. Bu kısım PandaMart'ın (Leering, MIT) bulgularına dayanır.
+- **Harita işaretleri:** Açık her dosyanın kişisinin üstünde, onu takip eden ve adını taşıyan bir işaret (kişi bulunamazsa arama bölgesinde), dedektifin üstünde de onu takip eden kırmızı bir işaret görünür. Kapatmak için ini'de `[rules] map_blips=0`.
 
 **Bilinen kısıtlar:**
 - Sadece 1.0.2.1 desteklenir.
