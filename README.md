@@ -9,6 +9,7 @@ Clean work pays, sloppy work brings witnesses and police, and the money goes int
 
 - GTA VI Xbox build **1.0.2.1**, running under **LARP** (or VIctory/darner).
 - Windows only.
+- **VISE is optional.** `dexter.dll` works on its own; VISE only adds the DEXTER app in the game's phone (and VISE is not needed for anything else).
 
 ## Install
 
@@ -18,9 +19,9 @@ On first start DEXTER writes `mods\dexter.ini` (settings, keys, progress) and `m
 On the first start the language follows Windows: Turkish Windows starts in Turkish, any other in English.
 To change it later: the menu row **SETTINGS > DİL / LANGUAGE** (applies at once), or `lang=en` / `lang=tr` under `[hud]` in `dexter.ini`.
 
-DEXTER works next to [VISE](https://github.com/letilav0/VISE) (written against VISE 0.6.2). Both hook the game's text lookup; with VISE loaded, DEXTER waits for VISE's hook and goes in front of it, so VISE's game UI and DEXTER's blip names both work. `dexter.log` says which way it went (`text hook:` lines).
+With [VISE](https://github.com/letilav0/VISE) (written against VISE 0.6.2), the game's phone gets a **DEXTER app**, red on black. Open the phone and pick the DEXTER tile on its home screen: the phone's own display shows the menu's case files tab, the Code rows (rule, suspicion, detective, blood), every open case with its sin, pay and distance, and the one you are tracking in red. Enter in the app tracks the next open case (after the last one, tracking stops); the arrow keys stay the phone's. Moving off the tile or closing the phone gives the display back. `[rules] phone_app=0` in `dexter.ini` takes it out. Without VISE the app is skipped and everything else works.
 
-With VISE, the game's phone gets a **DEXTER app**, red on black. Open the phone and pick the DEXTER tile on its home screen: the phone's own display shows the menu's case files tab, the Code rows (rule, suspicion, detective, blood), every open case with its sin, pay and distance, and the one you are tracking in red. Enter in the app tracks the next open case (after the last one, tracking stops); the arrow keys stay the phone's. Moving off the tile or closing the phone gives the display back. `[rules] phone_app=0` in `dexter.ini` takes it out.
+DEXTER works next to VISE: both hook the game's text lookup; with VISE loaded, DEXTER waits for VISE's hook and goes in front of it, so VISE's game UI and DEXTER's blip names both work. `dexter.log` says which way it went (`text hook:` lines).
 
 While a case is tracked, the satnav draws a **GPS route** to it (to its map marker), and takes it off when you get there or stop tracking. `[rules] gps_route=0` turns it off.
 
@@ -111,7 +112,7 @@ This project is not affiliated with or endorsed by them. No game files are inclu
 **DEXTER**, şehri bir gece vardiyasına çeviriyor: hedefi seç, sessizce hallet, süre bitmeden her izi yok et.
 Temiz iş para getirir. Dikkatsiz iş tanık ve polis getirir. Kazandığın para DEXTER MARKET'te harcanır.
 
-**Gereksinimler:** GTA VI Xbox build 1.0.2.1, LARP (ya da VIctory/darner) altında. Sadece Windows.
+**Gereksinimler:** GTA VI Xbox build 1.0.2.1, LARP (ya da VIctory/darner) altında. Sadece Windows. **VISE isteğe bağlıdır:** `dexter.dll` kendi başına çalışır; VISE sadece oyunun telefonuna DEXTER uygulamasını ekler, başka hiçbir şey için gerekmez.
 
 **Kurulum:** `dexter.dll` dosyasını oyunun `mods\` klasörüne kopyala. Bu kadar.
 Dil ilk açılışta Windows diline göre seçilir: Türkçe Windows ise Türkçe, değilse İngilizce.
@@ -142,7 +143,7 @@ Hepsi `dexter.ini` içindeki `[keys]` bölümünden değiştirilebilir.
 - **Şüphe ve dedektif:** Şüphe 100 olunca sıradaki işte bir dedektif peşine düşer. 20 sn boyunca 200 m uzak dur, ekersin. Kanıt üzerindeyken 8 m'de 3 sn yakalarsa iş yanar: −$1000 ve polis.
 - **Yalvarma, polis görmezden gelsin:** Tanınmış şüpheli yanına gelince ellerini kaldırıp yalvarır. Market: **Polis görmezden gelsin** ($2500) 5 dakika aranma seviyeni 0 tutar; aranırken alınamaz. K, oyunun nişan aldığın kişi dediği kişiyi seçer. Bu kısım PandaMart'ın (Leering, MIT) bulgularına dayanır.
 - **Harita işaretleri:** Açık her dosyanın kişisinin üstünde, onu takip eden ve adını taşıyan bir işaret (kişi bulunamazsa arama bölgesinde), dedektifin üstünde de onu takip eden kırmızı bir işaret görünür. Kapatmak için ini'de `[rules] map_blips=0`.
-- **Telefon uygulaması (VISE ile):** VISE kuruluysa telefonun ana ekranında kırmızı-siyah bir **DEXTER uygulaması** var. Telefonu aç, DEXTER kutucuğunu seç: telefonun kendi ekranında menüdeki DOSYA sekmesi görünür; Kod satırları (kural, şüphe, dedektif, kan izi), her açık dosya suçu, ödülü ve uzaklığıyla, takip ettiğin dosya kırmızı. Uygulamada Enter sıradaki açık dosyayı takibe alır (sonuncudan sonra takip kapanır); ok tuşları telefonun. Kutucuktan çıkınca ya da telefonu kapatınca ekran telefona geri verilir. Kapatmak için ini'de `[rules] phone_app=0`.
+- **Telefon uygulaması (VISE ile):** VISE kuruluysa telefonun ana ekranında kırmızı-siyah bir **DEXTER uygulaması** var. Telefonu aç, DEXTER kutucuğunu seç: telefonun kendi ekranında menüdeki DOSYA sekmesi görünür; Kod satırları (kural, şüphe, dedektif, kan izi), her açık dosya suçu, ödülü ve uzaklığıyla, takip ettiğin dosya kırmızı. Uygulamada Enter sıradaki açık dosyayı takibe alır (sonuncudan sonra takip kapanır); ok tuşları telefonun. Kutucuktan çıkınca ya da telefonu kapatınca ekran telefona geri verilir. Kapatmak için ini'de `[rules] phone_app=0`. VISE yoksa uygulama atlanır, diğer her şey çalışır.
 - **GPS rotası:** Bir dosyayı takip ederken navigasyon ona (haritadaki işaretine) yol çizer; vardığında ya da takibi bırakınca kalkar. Kapatmak için `[rules] gps_route=0`.
 
 **Bilinen kısıtlar:**
