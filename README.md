@@ -3,7 +3,7 @@
 DEXTER turns the city into a night-shift job: pick a target, make it quiet, and get rid of every trace before the clock runs out.
 Clean work pays, sloppy work brings witnesses and police, and the money goes into the DEXTER MARKET.
 
-> Version **0.10.1-beta**. Menus in English and Turkish. [Release notes](https://github.com/VertexDev190/dexter/releases/tag/v0.10.1-beta) · [Changelog](CHANGELOG.md)
+> Version **0.11.0-beta**. Menus in English and Turkish. [Release notes](https://github.com/VertexDev190/dexter/releases/tag/v0.11.0-beta) · [Changelog](CHANGELOG.md)
 
 ## Requirements
 
@@ -17,6 +17,12 @@ Copy `dexter.dll` to the game's `mods\` folder. Done.
 On first start DEXTER writes `mods\dexter.ini` (settings, keys, progress) and `mods\dexter.log`.
 On the first start the language follows Windows: Turkish Windows starts in Turkish, any other in English.
 To change it later: the menu row **SETTINGS > DİL / LANGUAGE** (applies at once), or `lang=en` / `lang=tr` under `[hud]` in `dexter.ini`.
+
+DEXTER works next to [VISE](https://github.com/letilav0/VISE) (written against VISE 0.6.2). Both hook the game's text lookup; with VISE loaded, DEXTER waits for VISE's hook and goes in front of it, so VISE's game UI and DEXTER's blip names both work. `dexter.log` says which way it went (`text hook:` lines).
+
+With VISE, the game's phone gets a **DEXTER app**, red on black. Open the phone and pick the DEXTER tile on its home screen: the phone's own display shows the menu's case files tab, the Code rows (rule, suspicion, detective, blood), every open case with its sin, pay and distance, and the one you are tracking in red. Enter in the app tracks the next open case (after the last one, tracking stops); the arrow keys stay the phone's. Moving off the tile or closing the phone gives the display back. `[rules] phone_app=0` in `dexter.ini` takes it out.
+
+While a case is tracked, the satnav draws a **GPS route** to it (to its map marker), and takes it off when you get there or stop tracking. `[rules] gps_route=0` turns it off.
 
 ## Keys
 
@@ -66,7 +72,9 @@ Witnesses who see you within 20 m call the police, so work at night and keep you
 
 The aim target, the hands-up task and the 5-minute police look-away follow what [PandaMart](https://github.com/Leering/PandaMart) (Leering, MIT licence) found on this same game build: native addresses and argument shapes. No PandaMart code is copied; DEXTER's C is written anew.
 
-The script-thread hook uses what [VISE](https://github.com/letilav0/VISE) (MIT licence) documented: scrThread_interp, its caller, the script-thread TLS fields and the native result buffer size, and how to give a blip free text through the game's text lookup. No VISE code is copied.
+The script-thread hook uses what [VISE](https://github.com/letilav0/VISE) (MIT licence) documented: scrThread_interp, its caller, the script-thread TLS fields and the native result buffer size, and how to give a blip free text through the game's text lookup. The phone app's tile, pick and picture go through VISE's game UI table; `src/dexter_vise.h` repeats that table's layout from VISE's headers (`tests/test_vise_abi.c` checks every offset against them). No VISE code is copied. How to put a screen of one's own on the phone in the player's hand and draw into it, and the satnav's script route form, were shown by VICEHUSTLING 1.4.1 by sylvester (CC BY-NC 4.0); DEXTER's code for them is its own.
+
+The game's hint box and clock come from addresses and byte patterns published in Z-ROX, the mod runtime of VITrainer, as shipped in [Vice City Studio](https://github.com/DVS-code/Vice-City-Studio) (GPL-3.0). Only these facts are used; no Z-ROX code is copied.
 
 The red entity blip uses the blip style and modifier hashes that [cop-blips](https://github.com/PhialsBasement/cop-blips) found; none of its code is used.
 
@@ -134,6 +142,8 @@ Hepsi `dexter.ini` içindeki `[keys]` bölümünden değiştirilebilir.
 - **Şüphe ve dedektif:** Şüphe 100 olunca sıradaki işte bir dedektif peşine düşer. 20 sn boyunca 200 m uzak dur, ekersin. Kanıt üzerindeyken 8 m'de 3 sn yakalarsa iş yanar: −$1000 ve polis.
 - **Yalvarma, polis görmezden gelsin:** Tanınmış şüpheli yanına gelince ellerini kaldırıp yalvarır. Market: **Polis görmezden gelsin** ($2500) 5 dakika aranma seviyeni 0 tutar; aranırken alınamaz. K, oyunun nişan aldığın kişi dediği kişiyi seçer. Bu kısım PandaMart'ın (Leering, MIT) bulgularına dayanır.
 - **Harita işaretleri:** Açık her dosyanın kişisinin üstünde, onu takip eden ve adını taşıyan bir işaret (kişi bulunamazsa arama bölgesinde), dedektifin üstünde de onu takip eden kırmızı bir işaret görünür. Kapatmak için ini'de `[rules] map_blips=0`.
+- **Telefon uygulaması (VISE ile):** VISE kuruluysa telefonun ana ekranında kırmızı-siyah bir **DEXTER uygulaması** var. Telefonu aç, DEXTER kutucuğunu seç: telefonun kendi ekranında menüdeki DOSYA sekmesi görünür; Kod satırları (kural, şüphe, dedektif, kan izi), her açık dosya suçu, ödülü ve uzaklığıyla, takip ettiğin dosya kırmızı. Uygulamada Enter sıradaki açık dosyayı takibe alır (sonuncudan sonra takip kapanır); ok tuşları telefonun. Kutucuktan çıkınca ya da telefonu kapatınca ekran telefona geri verilir. Kapatmak için ini'de `[rules] phone_app=0`.
+- **GPS rotası:** Bir dosyayı takip ederken navigasyon ona (haritadaki işaretine) yol çizer; vardığında ya da takibi bırakınca kalkar. Kapatmak için `[rules] gps_route=0`.
 
 **Bilinen kısıtlar:**
 - Sadece 1.0.2.1 desteklenir.

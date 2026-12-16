@@ -12,6 +12,9 @@ dist/*.exe
 # release packages are uploaded as release assets, not committed
 *.zip
 
+# third-party sources kept locally for reference (VISE, Vice City Studio, ViceHustling)
+third_party_src/
+
 # the mod's own ini lives next to the dll while playing; the packaged default
 # (dist/dexter.ini) stays tracked so a clone has a working config
 /dexter.ini

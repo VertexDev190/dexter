@@ -11,6 +11,9 @@
 #include <stdint.h>
 #include "dexter_logic.h"
 #include "dexter_ui.h"
+#include "dexter_vise.h"
+#include "dexter_phone.h"
+#include "dexter_phone_gdi.h"
 
 /* ------------------------------------------------------------------ RVAs */
 #define RVA_PLAYER        0x0ab56e38u
@@ -120,7 +123,9 @@ typedef struct {
     int double_contract, patrol_pct, event_pct;
     int weapon;   /* 0..DX_WEAPON_MAX */
     int suspicion;              /* [economy] 0..100 */
-    int code_rule, detective, map_blips;   /* [rules] */
+    int code_rule, detective, map_blips, game_hints;   /* [rules] */
+    int phone_app;              /* [rules] DEXTER's app on the game's phone (needs VISE) */
+    int gps_route;              /* [rules] the satnav's route to the tracked case */
 } dx_cfg;
 static dx_cfg g_cfg;
 
@@ -337,6 +342,9 @@ static void cfg_load(void) {
     c.code_rule = ini_i(L"rules", "code_rule", 1);
     c.detective = ini_i(L"rules", "detective", 1);
     c.map_blips = ini_i(L"rules", "map_blips", 1);
+    c.game_hints = ini_i(L"rules", "game_hints", 1);
+    c.phone_app = ini_i(L"rules", "phone_app", 1);
+    c.gps_route = ini_i(L"rules", "gps_route", 1);
     if (c.weapon < 0 || c.weapon > DX_WEAPON_MAX) c.weapon = 0;
     c.double_contract = ini_i(L"rules", "double_contract", 1);
     c.patrol_pct = ini_i(L"rules", "patrol_chance", 25);
@@ -420,6 +428,10 @@ static void cfg_save(void) {
     ini_put(L"economy", L"suspicion", L"%d", c.suspicion);
     ini_put(L"rules", L"code_rule", L"%d", c.code_rule);
     ini_put(L"rules", L"map_blips", L"%d", c.map_blips);
+    ini_put(L"rules", L"game_hints", L"%d", c.game_hints);
+    ini_put(L"rules", L"phone_app", L"%d", c.phone_app);
+    ini_put(L"rules", L"gps_route", L"%d", c.gps_route);
+    WritePrivateProfileStringW(L"rules", L"phone_contact", NULL, g_ini);   /* the old phone contact switch (gone 2026-12-16) */
     ini_put(L"rules", L"detective", L"%d", c.detective);
     ini_put(L"rules", L"double_contract", L"%d", c.double_contract);
     ini_put(L"rules", L"patrol_chance", L"%d", c.patrol_pct);
@@ -1614,12 +1626,49 @@ static void clock_scan(int hint) {
 }
 
 /* force = 1: scan now around the entered time. Otherwise only the saved address is checked. */
+/* ---- game functions found by their bytes in build 1.0.2.1. Addresses and byte patterns from Z-ROX
+   (VITrainer's mod runtime, shipped in Vice City Studio, GPL-3.0): used as facts, the code here is our own.
+   Each is checked on the live bytes before it is used. */
+static int site_ok(uint32_t rva, const uint8_t *want, int n, const char *what) {
+    uint8_t b[64];   /* 32 was too small for the 37-byte GetCurrentScriptHandler check (2026-12-16) */
+    if (!g_base || n > (int)sizeof b || !rd(g_base + rva, b, (size_t)n) || memcmp(b, want, (size_t)n)) {
+        dlog("game site %s at 0x%x: bytes differ - not used", what, rva);
+        return 0;
+    }
+    return 1;
+}
+/* rip-relative operand: the target rva of the disp32 at insn+disp_at, for an instruction of insn_len bytes */
+static uint32_t site_rip(uint32_t insn, int disp_at, int insn_len) {
+    int32_t d = 0;
+    if (!rd(g_base + insn + (uint32_t)disp_at, &d, 4)) return 0;
+    return (uint32_t)((int64_t)insn + insn_len + d);
+}
+
+/* the game clock: Clock_SetTime loads the clock struct with vmovups ymm0,[rip+X] at +7; hour u32 at
+   +0x10, minute at +0x14 (Z-ROX). Read from memory: no menu, no scan. */
+#define RVA_CLOCK_SET_TIME 0x01AB9B20u
+static uint32_t game_clock_rva(void) {
+    static const uint8_t want[] = { 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0xC5, 0xFC, 0x10, 0x05 };
+    if (!site_ok(RVA_CLOCK_SET_TIME, want, sizeof want, "Clock_SetTime")) return 0;
+    return site_rip(RVA_CLOCK_SET_TIME + 7, 4, 8) + 0x10;
+}
+
 static DWORD WINAPI clock_thread(LPVOID force) {
     if (InterlockedExchange(&g_clock_busy, 1)) return 0;
     InterlockedExchange(&g_clock_state, CLK_SEARCHING);
     InterlockedExchange(&g_clk_n, 0);
     if (!force) {
         int g0, g1;
+        uint32_t gc = game_clock_rva();
+        if (gc && clock_read_enc(gc, DX_CE_HM32, &g0)) {
+            InterlockedExchange(&g_clock_order, DX_CE_HM32);
+            InterlockedExchange(&g_clock_rva, (LONG)gc);
+            InterlockedExchange(&g_clock_state, CLK_FOUND);
+            dlog("clock: the game's own clock at rva 0x%x says %02d:%02d", gc, g0 / 3600, g0 / 60 % 60);
+            InterlockedExchange(&g_clock_busy, 0);
+            return 0;
+        }
+        if (gc) dlog("clock: the game's own clock at rva 0x%x does not read as a time yet", gc);
         if (g_cfg.clock_rva && clock_read_enc(g_cfg.clock_rva, g_cfg.clock_order, &g0)) {
             Sleep(30000);
             if (clock_read_enc(g_cfg.clock_rva, g_cfg.clock_order, &g1) && dx_gsec_delta(g0, g1) >= 30 && dx_gsec_delta(g0, g1) <= 7200) {
@@ -1636,6 +1685,18 @@ static DWORD WINAPI clock_thread(LPVOID force) {
         InterlockedExchange(&g_clock_state, CLK_NONE);
         InterlockedExchange(&g_clock_busy, 0);
         return 0;
+    }
+    {   /* the game's own clock needs no scan: keep it */
+        uint32_t gc = game_clock_rva();
+        int g;
+        if (gc && clock_read_enc(gc, DX_CE_HM32, &g)) {
+            InterlockedExchange(&g_clock_order, DX_CE_HM32);
+            InterlockedExchange(&g_clock_rva, (LONG)gc);
+            InterlockedExchange(&g_clock_state, CLK_FOUND);
+            dlog("clock scan not needed: the game's own clock says %02d:%02d", g / 3600, g / 60 % 60);
+            InterlockedExchange(&g_clock_busy, 0);
+            return 0;
+        }
     }
     InterlockedExchange(&g_clock_rva, 0);
     dlog("clock scan started (about 50 s, keep playing - do not pause)");
@@ -1660,6 +1721,15 @@ static int clock_native(int *h, int *m);
 
 static void update_clock(void) {
     int h, m;
+    if (g_clock_rva && g_clock_order == DX_CE_HM32) {   /* the game's own clock struct */
+        int g;
+        if (clock_read_enc((uint32_t)g_clock_rva, DX_CE_HM32, &g)) {
+            static int compared;
+            if (!compared && clock_native(&h, &m)) { compared = 1; dlog("clock: game clock %02d:%02d, GET_CLOCK natives %02d:%02d", g / 3600, g / 60 % 60, h, m); }
+            S.clock_native = 0; S.clock_ok = 1; S.hh = g / 3600; S.mm = g / 60 % 60; S.clock_bad = 0;
+            return;
+        }
+    }
     if (clock_native(&h, &m)) {
         if (!S.clock_native) {
             int g = -1;
@@ -2691,6 +2761,39 @@ static int hidden_skip(uint64_t e) {
 
 #define DX_CASE_KEEP_DIST 2000.0f   /* a case stays until you are this far from the person */
 
+#define NH_IS_ENTITY_IN_WATER 0x53BB98DC221A3EDAull   /* 2 -> BOOL */
+/* drivers of boats near you: a case person on a boat is a marker on open sea (2026-12-16) */
+static int boat_drivers(uint64_t out[][2], int max) {
+    dx_pool p;
+    int n = 0;
+    if (!open_pool(RVA_VEH_POOL, &p, "vehicle")) return 0;
+    for (uint32_t i = 0; i < p.max && n < max; i++) {
+        uint64_t v, vg[2], r[4];
+        dx_vec3 pos;
+        if (!dx_pool_get(rd, &p, i, &v) || !dx_vehicle_is_boat(rd, v) || !dx_ent_pos(rd, v, &pos) || dx_dist(pos, S.ppos) > DX_CASE_MAX_DIST) continue;
+        if (!ent_guid(v, vg)) continue;
+        uint64_t a[3] = { vg[0], vg[1], (uint64_t)(uint32_t)-1 };
+        if (!nat_call(NH_GET_PED_IN_VEHICLE_SEAT, a, 3, r) || (!r[0] && !r[1])) continue;
+        out[n][0] = r[0]; out[n][1] = r[1]; n++;
+    }
+    return n;
+}
+
+static int on_water(uint64_t e, const uint64_t bd[][2], int nb) {
+    uint64_t g[2], r[4];
+    if (!ent_guid(e, g)) return 0;
+    const char *why = NULL;
+    for (int i = 0; i < nb && !why; i++) if (bd[i][0] == g[0] && bd[i][1] == g[1]) why = "drives a boat";
+    if (!why && nat_call(NH_IS_ENTITY_IN_WATER, g, 2, r) && (r[0] & 0xff)) why = "is in the water";
+    if (!why) return 0;
+    static uint64_t seen[32];
+    static int seen_n;
+    for (int i = 0; i < seen_n && i < 32; i++) if (seen[i] == e) return 1;
+    seen[seen_n++ % 32] = e;
+    dlog("case: skipped ped 0x%llx - %s", (unsigned long long)e, why);
+    return 1;
+}
+
 static void case_fill(int slot) {
     dx_pool p;
     if (!open_pool(RVA_PED_POOL, &p, "ped")) return;
@@ -2706,12 +2809,14 @@ static void case_fill(int slot) {
         if (d < DX_CASE_MIN_DIST || d > DX_CASE_MAX_DIST) continue;
         cand[n++] = e;
     }
+    static uint64_t bd[32][2];
+    int nb = n ? boat_drivers(bd, 32) : 0;
     for (int tries = 0; tries < 6 && n > 0; tries++) {
         int k = (int)(rnd() % (uint32_t)n);
         uint64_t e = cand[k];
         cand[k] = cand[--n];
         if (ped_bool(NH_IS_PED_HUMAN, e, 0) != 1 || ped_bool(NH_IS_PED_A_PLAYER, e, 1) != 0 || !ped_alive(rd, e, NULL)) continue;
-        if (story_ped(e) || hidden_skip(e)) continue;
+        if (story_ped(e) || hidden_skip(e) || on_water(e, bd, nb)) continue;
         dx_case *c = &S.cases[slot];
         memset(c, 0, sizeof *c);
         c->ent = e;
@@ -3235,37 +3340,65 @@ static void sj_drain(void) {
 /* ---- which script thread owns our blips: a blip goes when the script that made it ends, so pin
    the thread seen the most times (the long-lived ones run every frame since the game started) */
 #define PIN_N 48
-static struct { uint64_t thr; uint32_t hits; uint64_t last; } g_pin_t[PIN_N];
-static struct { uint64_t thr, since, pick_at; int changes; } g_pin;
+static struct { uint64_t thr; uint32_t hits; uint64_t last, first, hd_at; int hd; } g_pin_t[PIN_N];   /* hd: the game gave this thread a handler when checked at hd_at */
+static struct { uint64_t thr, since, pick_at, lost_at; int changes, told_none; } g_pin;
 
-static void pin_note(uint64_t thr, uint64_t now) {
+static int pin_note(uint64_t thr, uint64_t now) {
     int free_i = -1, old_i = 0;
     for (int i = 0; i < PIN_N; i++) {
-        if (g_pin_t[i].thr == thr) { g_pin_t[i].hits++; g_pin_t[i].last = now; return; }
+        if (g_pin_t[i].thr == thr) { g_pin_t[i].hits++; g_pin_t[i].last = now; return i; }
         if (!g_pin_t[i].thr && free_i < 0) free_i = i;
         if (g_pin_t[i].last < g_pin_t[old_i].last) old_i = i;
     }
     int i = free_i >= 0 ? free_i : old_i;   /* full: reuse the one not seen for the longest */
-    g_pin_t[i].thr = thr; g_pin_t[i].hits = 1; g_pin_t[i].last = now;
+    g_pin_t[i].thr = thr; g_pin_t[i].hits = 1; g_pin_t[i].last = now; g_pin_t[i].first = now; g_pin_t[i].hd = 0; g_pin_t[i].hd_at = 0;
+    return i;
 }
 
 /* returns 1 when the pinned thread changed (blips of the old one are gone with it) */
+/* the script's handler: blip and entity natives take it from the running thread and call through it without a
+   null check; a thread without one crashed BLIP_ADD_FOR_COORDS (read 0x0, 2026-12-16). The handler is not a field
+   of the thread object (thread +0x378 read 0 on every thread while natives worked): only the game's getter knows. */
+/* GetCurrentScriptHandler (217 callers in the image): the handler the natives use, for the running thread.
+   Called only inside our callback with the script context checked; 0 = natives that need it would crash. */
+#define RVA_GET_CUR_HANDLER 0x00A54D90u
+typedef uint64_t (*get_handler_fn)(void);
+static get_handler_fn g_get_handler;
 static int pin_pick(uint64_t now) {
     if (now < g_pin.pick_at) return 0;
     g_pin.pick_at = now + 2000;
     for (int i = 0; i < PIN_N; i++)
-        if (g_pin_t[i].thr == g_pin.thr && now - g_pin_t[i].last < 3000) return 0;   /* still alive */
+        if (g_pin_t[i].thr == g_pin.thr && now - g_pin_t[i].last < 15000) return 0;   /* still alive (a script may WAIT for seconds; 3 s left doubles on the map) */
     int best = -1;
-    for (int i = 0; i < PIN_N; i++)
-        if (g_pin_t[i].thr && now - g_pin_t[i].last < 1000 && (best < 0 || g_pin_t[i].hits > g_pin_t[best].hits)) best = i;
-    if (best < 0 || g_pin_t[best].hits < 200) return 0;   /* wait until a thread has run a while */
+    for (int i = 0; i < PIN_N; i++)   /* running now, ran a while, has a handler; the one seen first lasts longest */
+        if (g_pin_t[i].thr && now - g_pin_t[i].last < 1000 && g_pin_t[i].hits >= 200 && (best < 0 || g_pin_t[i].first < g_pin_t[best].first) &&
+            g_pin_t[i].hd && now - g_pin_t[i].hd_at < 5000) best = i;
+    if (best < 0) {
+        if (!g_pin.thr && !g_pin.lost_at) g_pin.lost_at = now;   /* waiting from here (start, or after a thread ended) */
+        if (!g_pin.thr && now - g_pin.lost_at > 30000 && g_pin.told_none < 3) {   /* say why nothing is picked */
+            g_pin.told_none++;
+            dlog("script hook: no script thread to use for %llu s - threads now:", (unsigned long long)((now - g_pin.lost_at) / 1000));
+            for (int i = 0, n = 0; i < PIN_N && n < 12; i++) {
+                if (!g_pin_t[i].thr || now - g_pin_t[i].last >= 1000) continue;
+                uint64_t vt = 0;
+                rd(g_pin_t[i].thr, &vt, 8);
+                dlog("  thread 0x%llx vtable rva 0x%llx hits %u age %llu s, game handler %s (checked %llu ms ago)", (unsigned long long)g_pin_t[i].thr,
+                     (unsigned long long)(vt - g_base), g_pin_t[i].hits, (unsigned long long)((now - g_pin_t[i].first) / 1000),
+                     g_pin_t[i].hd ? "yes" : "no", (unsigned long long)(g_pin_t[i].hd_at ? now - g_pin_t[i].hd_at : 0));
+                n++;
+            }
+            g_pin.lost_at = now;
+        }
+        return 0;
+    }
     uint64_t old = g_pin.thr;
     g_pin.thr = g_pin_t[best].thr;
     g_pin.since = now;
     g_pin.changes++;
-    dlog("script hook: blips go on script thread 0x%llx (seen %u times)%s", (unsigned long long)g_pin.thr, g_pin_t[best].hits,
-         old ? " - the last one ended" : "");
-    return old != 0;
+    g_pin.lost_at = 0; g_pin.told_none = 0;
+    dlog("script hook: blips go on script thread 0x%llx (seen %u times in %llu s, the game gives it a handler)%s", (unsigned long long)g_pin.thr, g_pin_t[best].hits,
+         (unsigned long long)((now - g_pin_t[best].first) / 1000), old ? " - the last one ended" : "");
+    return 1;   /* new owner: blips are made again and the case people and detective kept again */
 }
 
 /* the context VISE checks: the game's TLS block has this thread as current, a thread id, state running */
@@ -3336,42 +3469,140 @@ static uint32_t dx_text_label(const char *words) {
     return DX_TEXT_BASE + i;
 }
 
-static int install_text_hook(void) {
-    if (!GetPrivateProfileIntW(L"debug", L"text_hook", 1, g_ini)) { dlog("text hook: off in the ini ([debug] text_hook=0) - blips unnamed"); return 0; }
-    uint64_t fn = g_base + RVA_TEXT_FIND;
-    static const uint8_t pro[16] = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78 };
-    uint8_t b[16];
-    if (!rd(fn, b, 16) || memcmp(b, pro, 16)) {
-        dlog("text hook: text lookup 0x%x reads %02X %02X %02X %02X %02X, not the expected prologue (another mod?) - blips unnamed",
-             RVA_TEXT_FIND, b[0], b[1], b[2], b[3], b[4]);
-        return 0;
+/* VISE (github.com/letilav0/VISE, MIT) hooks this same function (0.6.2: 16 bytes, jmp [rip+0] to its detour)
+   and checks its 16 original bytes first: had DEXTER's jmp been there before it, VISE's whole game UI (phone
+   contacts and messages, pages) would stay off. So with VISE loaded DEXTER never patches the original bytes:
+   it waits for VISE's jmp and goes in front of it with its own 8 bytes (VISE's detour address after them
+   stays) - our labels answered by us, every other label on to VISE's detour, as before to the game. At exit
+   VISE writes the 16 original bytes back, which takes DEXTER's jmp off too (2026-12-16). */
+#define VISE_TEXT_WAIT_MS 120000u
+static const uint8_t k_text_pro[16] = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78 };
+
+static int module_range(HMODULE m, uint64_t *lo, uint64_t *hi) {
+    uint32_t lfanew = 0, size = 0;
+    uint64_t b = (uint64_t)(uintptr_t)m;
+    if (!m || !rd(b + 0x3c, &lfanew, 4) || lfanew >= 0x1000 || !rd(b + lfanew + 0x50, &size, 4) || !size) return 0;
+    *lo = b;
+    *hi = b + size;
+    return 1;
+}
+
+/* Where VISE's hook on the text lookup goes (its detour inside vise_core.dll), 0 when the bytes are not VISE's.
+   0.6.2 uses an InlineHook (jmp [rip+0], the detour's address, 2 nops over the 16 bytes); a JumpHook (jmp rel32
+   to a stub doing jmp [rip+0], the other 11 bytes original) is taken too. */
+static uint64_t vise_text_detour(uint64_t fn, const uint8_t b[16], const char **how) {
+    static const uint8_t jmp_abs[6] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    uint64_t lo, hi, d, to;
+    uint8_t st[14];
+    if (!module_range(GetModuleHandleW(L"vise_core.dll"), &lo, &hi)) return 0;
+    if ((d = dx_vise_inline_detour(b, lo, hi))) { *how = "jmp [rip+0]"; return d; }
+    if ((to = dx_jmp_rel32_target(fn, b)) && !memcmp(b + 5, k_text_pro + 5, 11) && rd(to, st, 14) && !memcmp(st, jmp_abs, 6)) {
+        memcpy(&d, st + 6, 8);
+        if (d >= lo && d < hi) { *how = "jmp rel32 to a jmp [rip+0] stub"; return d; }
     }
-    if (fn & 7) { dlog("text hook: text lookup not 8-byte aligned - blips unnamed"); return 0; }
+    return 0;
+}
+
+/* VISE's files next to the game's exe (its loader may still be starting) */
+static int vise_files(void) {
+    wchar_t p[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, p, MAX_PATH);
+    wchar_t *s = (n && n < MAX_PATH) ? wcsrchr(p, L'\\') : NULL;
+    if (!s || (size_t)(s - p) + 16 >= MAX_PATH) return 0;
+    wcscpy(s + 1, L"vise_core.dll");
+    return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+}
+
+/* 1 = in, 0 = given up (logged), -1 = the bytes changed under us: look again */
+static int text_hook_put(uint64_t fn, const uint8_t b[16], uint64_t chain_to) {
     uint8_t *pg = alloc_near(fn);   /* RWX: the stub reads N from this page */
     if (!pg) { dlog("text hook: no free page within 2GB - blips unnamed"); return 0; }
-    int64_t rel = (int64_t)(uintptr_t)pg - (int64_t)(fn + 5);
-    if (rel < INT32_MIN || rel > INT32_MAX) { VirtualFree(pg, 0, MEM_RELEASE); dlog("text hook: stub out of range"); return 0; }
-    int n = dx_text_stub_build(pg, b, fn + 8, (uint64_t)(uintptr_t)g_txt_e, DX_TEXT_BASE);
-    if (!n) { VirtualFree(pg, 0, MEM_RELEASE); dlog("text hook: stub too long"); return 0; }
-    FlushInstructionCache(GetCurrentProcess(), pg, DX_TXT_PAGE_USED);
-    g_txt_page = pg;
-    /* one atomic 8-byte write: jmp rel32 to the stub + the 3 original bytes after it (never run) */
     uint8_t nb[8];
-    int32_t r32 = (int32_t)rel;
-    nb[0] = 0xE9; memcpy(nb + 1, &r32, 4); nb[5] = b[5]; nb[6] = b[6]; nb[7] = b[7];
-    DWORD old;
-    if (!VirtualProtect((void *)(uintptr_t)fn, 8, PAGE_EXECUTE_READWRITE, &old)) { dlog("text hook: VirtualProtect failed %lu", GetLastError()); g_txt_page = NULL; return 0; }
-    LONG64 v;
+    if (!dx_text_jmp8(nb, b, fn, (uint64_t)(uintptr_t)pg)) { VirtualFree(pg, 0, MEM_RELEASE); dlog("text hook: stub out of range - blips unnamed"); return 0; }
+    int n = chain_to ? dx_text_stub_build_chain(pg, chain_to, (uint64_t)(uintptr_t)g_txt_e, DX_TEXT_BASE)
+                     : dx_text_stub_build(pg, b, fn + 8, (uint64_t)(uintptr_t)g_txt_e, DX_TEXT_BASE);
+    if (!n) { VirtualFree(pg, 0, MEM_RELEASE); dlog("text hook: stub too long - blips unnamed"); return 0; }
+    FlushInstructionCache(GetCurrentProcess(), pg, DX_TXT_PAGE_USED);
+    /* one atomic 8-byte compare-and-swap (nb: see dx_text_jmp8); nothing is written if the 8 bytes are no
+       longer the ones looked at */
+    LONG64 want, v;
+    memcpy(&want, b, 8);
     memcpy(&v, nb, 8);
-    InterlockedExchange64((volatile LONG64 *)(uintptr_t)fn, v);
+    DWORD old;
+    if (!VirtualProtect((void *)(uintptr_t)fn, 8, PAGE_EXECUTE_READWRITE, &old)) {
+        VirtualFree(pg, 0, MEM_RELEASE);
+        dlog("text hook: VirtualProtect failed %lu - blips unnamed", GetLastError());
+        return 0;
+    }
+    LONG64 was = InterlockedCompareExchange64((volatile LONG64 *)(uintptr_t)fn, v, want);
     VirtualProtect((void *)(uintptr_t)fn, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)fn, 8);
     mem_cache_reset();
+    if (was != want) { VirtualFree(pg, 0, MEM_RELEASE); dlog("text hook: the text lookup changed while patching - looking again"); return -1; }
+    MemoryBarrier();
+    g_txt_page = pg;   /* names from now on (N stays 0 until the first one) */
     uint8_t chk[8];
     rd(fn, chk, 8);
-    dlog("text hook: installed at 0x%x -> stub 0x%llx (%d bytes) readback_ok=%d; labels 0x%x.. for blip names", RVA_TEXT_FIND,
-         (unsigned long long)(uintptr_t)pg, n, !memcmp(chk, nb, 8), DX_TEXT_BASE);
+    if (chain_to)
+        dlog("text hook: in front of VISE's hook at 0x%x -> stub 0x%llx (%d bytes) readback_ok=%d; labels 0x%x.. for blip names, every other label goes on to VISE (0x%llx)",
+             RVA_TEXT_FIND, (unsigned long long)(uintptr_t)pg, n, !memcmp(chk, nb, 8), DX_TEXT_BASE, (unsigned long long)chain_to);
+    else
+        dlog("text hook: installed at 0x%x -> stub 0x%llx (%d bytes) readback_ok=%d; labels 0x%x.. for blip names", RVA_TEXT_FIND,
+             (unsigned long long)(uintptr_t)pg, n, !memcmp(chk, nb, 8), DX_TEXT_BASE);
     return 1;
+}
+
+static DWORD WINAPI text_hook_thread(LPVOID u) {
+    (void)u;
+    uint64_t fn = g_base + RVA_TEXT_FIND;
+    if (fn & 7) { dlog("text hook: text lookup not 8-byte aligned - blips unnamed"); return 0; }
+    HMODULE vise = GetModuleHandleW(L"vise_core.dll");
+    if (!vise && vise_files()) {   /* VISE's files are here: give its loader a moment */
+        for (int i = 0; i < 60 && !vise && !g_quit; i++) { Sleep(250); vise = GetModuleHandleW(L"vise_core.dll"); }
+        if (!vise) dlog("text hook: VISE's files are next to the game but vise_core.dll is not loaded (VISE off?) - DEXTER hooks the text lookup itself");
+    }
+    if (vise)
+        dlog("text hook: VISE is loaded (vise_core.dll at 0x%llx) - waiting for VISE's text lookup hook to go in front of it (VISE needs the original bytes)",
+             (unsigned long long)(uintptr_t)vise);
+    uint64_t t0 = GetTickCount64();
+    int said = 0, odd = 0;
+    while (!g_quit) {
+        uint8_t b[16];
+        if (!rd(fn, b, 16)) { dlog("text hook: text lookup 0x%x unreadable - blips unnamed", RVA_TEXT_FIND); return 0; }
+        uint64_t waited = GetTickCount64() - t0;
+        int r;
+        if (!memcmp(b, k_text_pro, 16)) {
+            if (vise && waited < VISE_TEXT_WAIT_MS) {
+                if (!said && waited > 15000) { dlog("text hook: VISE has not hooked the text lookup after 15 s - still waiting (blips unnamed until then)"); said = 1; }
+                Sleep(250);
+                continue;
+            }
+            if (vise) dlog("text hook: VISE did not hook the text lookup in %u s (its game UI is off) - DEXTER hooks it itself", VISE_TEXT_WAIT_MS / 1000);
+            r = text_hook_put(fn, b, 0);
+        } else {
+            const char *how = "";
+            uint64_t det = vise ? vise_text_detour(fn, b, &how) : 0;
+            if (!det && ++odd < 6) { Sleep(200); continue; }   /* VISE writes its 16 bytes with memcpy: maybe caught half way */
+            if (!det) {
+                dlog("text hook: text lookup 0x%x reads %02X %02X %02X %02X %02X %02X, %s - blips unnamed", RVA_TEXT_FIND, b[0], b[1], b[2], b[3], b[4], b[5],
+                     vise ? "not VISE's hook (another mod?)" : "not the expected prologue (another mod?)");
+                return 0;
+            }
+            dlog("text hook: VISE's hook is there after %llu ms (%s -> vise_core.dll+0x%llx)", (unsigned long long)waited, how,
+                 (unsigned long long)(det - (uint64_t)(uintptr_t)vise));
+            r = text_hook_put(fn, b, det);
+        }
+        if (r >= 0) return 0;
+        Sleep(50);
+    }
+    return 0;
+}
+
+static void start_text_hook(void) {
+    if (!GetPrivateProfileIntW(L"debug", L"text_hook", 1, g_ini)) { dlog("text hook: off in the ini ([debug] text_hook=0) - blips unnamed"); return; }
+    HANDLE t = CreateThread(NULL, 0, text_hook_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    else dlog("text hook: no thread (%lu) - blips unnamed", GetLastError());
 }
 
 static void utf8_of(const wchar_t *w, char *out, int n) {
@@ -3379,13 +3610,91 @@ static void utf8_of(const wchar_t *w, char *out, int n) {
     if (w && !WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL)) out[0] = 0;
 }
 
+/* ---- the game's own hint box: DEXTER's messages also show in full screen (the overlay does not).
+   GetUiMessageQueue = mov rax,[rip+X]; ret. UiMsgQueue_ShowTextTimed(queue, float seconds, const char *utf8)
+   copies the text. Game thread only. */
+#define RVA_UI_QUEUE_READ 0x001268F0u
+#define RVA_UI_SHOW_TIMED 0x0225CAA0u
+typedef void (*ui_show_timed_fn)(void *queue, float seconds, const char *utf8);
+static uint64_t g_ui_queue_at;   /* address of the queue pointer, 0 = not usable */
+static ui_show_timed_fn g_ui_show;
+static int g_ui_tried, g_ui_shown;
+
+static void game_ui_init(void) {
+    if (g_ui_tried) return;
+    g_ui_tried = 1;
+    static const uint8_t q[] = { 0x48, 0x8B, 0x05, 0x31, 0x86, 0x78, 0x07, 0xC3 };
+    static const uint8_t t[] = { 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00,
+                                 0xC5, 0xF8, 0x29, 0xB4, 0x24, 0x90, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x5C };
+    if (!g_cfg.game_hints || !site_ok(RVA_UI_QUEUE_READ, q, sizeof q, "GetUiMessageQueue") ||
+        !site_ok(RVA_UI_SHOW_TIMED, t, sizeof t, "UiMsgQueue_ShowTextTimed")) {
+        dlog("game hints: off (%s)", g_cfg.game_hints ? "bytes differ" : "ini [rules] game_hints=0");
+        return;
+    }
+    g_ui_queue_at = g_base + site_rip(RVA_UI_QUEUE_READ, 3, 7);
+    g_ui_show = (ui_show_timed_fn)(uintptr_t)(g_base + RVA_UI_SHOW_TIMED);
+    dlog("game hints: on (queue pointer at rva 0x%llx)", (unsigned long long)(g_ui_queue_at - g_base));
+}
+
+/* returns 1 if the game took the text */
+static int game_hint(const wchar_t *w, int ms) {
+    game_ui_init();
+    if (!g_ui_show || !w || !w[0]) return 0;
+    uint64_t queue = 0;
+    if (!rd(g_ui_queue_at, &queue, 8) || !queue) return 0;
+    char u[256];
+    utf8_of(w, u, (int)sizeof u);
+    if (!u[0]) return 0;
+    /* the duration is in SECONDS: ShowText (no time) turns its reading time into seconds with *0.001 before it
+       jumps here, and the field it fills (+0x4C) is the titled message's seconds. Milliseconds kept the first
+       message up for hours and every later one waited behind it (2026-12-16). */
+    float secs = (float)ms / 1000.0f;
+    if (secs < 2.0f) secs = 2.0f;
+    if (secs > 10.0f) secs = 10.0f;
+    g_ui_show((void *)(uintptr_t)queue, secs, u);
+    if (g_ui_shown++ < 12) dlog("game hint shown (%.1f s): %s", secs, u);
+    return 1;
+}
+
+/* the hint without its numbers: "Cesede yaklas (12 m)" and "(11 m)" are the same step */
+static void hint_key(const wchar_t *w, wchar_t *k, int n) {
+    int j = 0;
+    for (int i = 0; w[i] && j < n - 1; i++) if (w[i] < L'0' || w[i] > L'9') k[j++] = w[i];
+    k[j] = 0;
+}
+
+/* main tick: every new toast goes to the game's hint box; during a job the next step (the overlay's hint
+   line) goes there too when it changes and every 45 s - the overlay is not seen in full screen or with the
+   HUD off, and a player with four bags in the trunk saw no word about the boat (2026-12-16) */
+static void game_hint_pump(void) {
+    static wchar_t last[96], step[96];
+    static uint64_t last_until, step_at;
+    if (S.toast_until > g_ticks) {
+        if (S.toast_until == last_until && !wcscmp(last, S.toast)) return;
+        last_until = S.toast_until;
+        memcpy(last, S.toast, sizeof last);
+        game_hint(S.toast, (int)((S.toast_until - g_ticks) * 1000 / 30));
+        step_at = g_ticks + 3 * 30;   /* the step comes back after the toast */
+        return;
+    }
+    int job = dx_bags_active(S.bags) || (S.target && S.dead) || S.cleaning || S.cyc_on;
+    if (!job || !S.hint[0] || !wcscmp(S.hint, L"-")) { step[0] = 0; return; }
+    wchar_t k[96];
+    hint_key(S.hint, k, 96);
+    if (!wcscmp(k, step) && g_ticks < step_at) return;
+    if (wcscmp(k, step)) memcpy(step, k, sizeof step);
+    step_at = g_ticks + 45 * 30;
+    game_hint(S.hint, 5000);
+}
+
 /* ---- map blips: the main tick says what should be on the map, the script thread makes it so */
 enum { MB_CASE0, MB_DET = MB_CASE0 + DX_CASES, MB_N };
 static const char *const k_mb_name[MB_N] = { "case1", "case2", "case3", "detective" };
 typedef struct { int want, ent, red, area; uint32_t key; dx_vec3 p; uint64_t g[2]; char text[48]; } mb_want;
-static struct { volatile LONG lock; mb_want w[MB_N]; } g_mbw;                     /* written by the main tick */
+static struct { volatile LONG lock; mb_want w[MB_N]; int gps_on; uint32_t gps_key; dx_vec3 gps_p; char gps_why[32]; } g_mbw;                     /* written by the main tick */
 static struct { uint32_t h, key, label; int fails, ent; uint64_t check_at; dx_vec3 pos; } g_mb[MB_N];
 static int g_ent_diag, g_ent_gone, g_mv_logged;   /* script thread only */
+static uint32_t g_mb_orphan[MB_N];   /* blip handles the last pinned thread made */
 /* case blips are points that follow the person: the game dropped entity blips on case people within
    3 s, with and without a colour modifier (2026-12-15), while the detective's stayed */
 static int g_case_pts = 1;
@@ -3451,8 +3760,34 @@ static void mb_publish(void) {
             d->key = (uint32_t)(S.det_g[0] ^ S.det_g[0] >> 32 ^ S.det_g[1]) | 1u;
         }
     }
+    /* the satnav's route: to where the tracked case's marker is, off when you are there */
+    static int gps_near;
+    static uint32_t gps_was;
+    int gps_on = 0;
+    uint32_t gps_key = 0;
+    dx_vec3 gps_p = { 0, 0, 0 };
+    const char *gps_why = "no case tracked";
+    if (!g_cfg.gps_route) gps_why = "gps_route=0";
+    else if (!g_cfg.code_rule) gps_why = "code rule off";
+    else if (S.case_sel >= 0 && S.case_sel < DX_CASES && S.cases[S.case_sel].on) {
+        dx_case *c = &S.cases[S.case_sel];
+        dx_vec3 cp;
+        gps_key = dx_joaat(c->name) ^ (uint32_t)(S.case_sel + 1);   /* which case: another one is routed at once */
+        if (gps_key != gps_was) gps_near = 0;
+        gps_was = gps_key;
+        gps_p = c->area;
+        if (case_still_there(c) && dx_ent_pos(rd, c->ent, &cp)) gps_p = cp;   /* on the person, like the marker */
+        const float d = S.ppos_ok ? dx_dist(S.ppos, gps_p) : 1e9f;
+        gps_near = gps_near ? d < 60.0f : d < 35.0f;
+        gps_on = !gps_near;
+        gps_why = gps_near ? "at the case" : "";
+    }
     while (InterlockedCompareExchange(&g_mbw.lock, 1, 0) != 0) YieldProcessor();
     memcpy(g_mbw.w, w, sizeof w);
+    g_mbw.gps_on = gps_on;
+    g_mbw.gps_p = gps_p;
+    g_mbw.gps_key = gps_key;
+    snprintf(g_mbw.gps_why, sizeof g_mbw.gps_why, "%s", gps_why);
     InterlockedExchange(&g_mbw.lock, 0);
     if (g_ticks % (30 * 30)) return;   /* every 30 s: where each case marker is, where its person is */
     for (int k = 0; k < DX_CASES; k++) {
@@ -3577,13 +3912,444 @@ static void mb_sync(uint64_t now) {
 
 static struct { int logged, bad; uint64_t next; } g_scr;
 
+/* ---------------------------------------------------------------- phone app (needs VISE)
+ * A DEXTER tile on the game phone's home screen. Picking it shows the menu's case files tab ON THE PHONE'S
+ * OWN DISPLAY, red on black, like the phone's own apps; moving off the tile or closing the phone gives the
+ * display back. The app only shows: the phone keeps its keys (its home screen reads them too), so tracking
+ * stays in the menu.
+ * - VISE's game UI table (dexter_vise.h) gives the tile, the pick and the phone's state.
+ * - The display: the phone in the player's hand is an entity with a screen of its own (a render target).
+ *   DEXTER allocates one, puts it on the phone in place of the phone's own (given back on close) and draws
+ *   into it every frame: one sprite of a picture DEXTER renders with GDI on a thread of its own
+ *   (dexter_phone_gdi.h) and gives VISE (picture_rgba: a texture dictionary, one texture joaat(name)).
+ * The way to a screen on the phone (render target on the phone entity, the sprite command into it) and the
+ * GPS form further down were shown by VICEHUSTLING 1.4.1 (sylvester, CC BY-NC 4.0); the code here is DEXTER's.
+ * Off with [rules] phone_app=0; without VISE nothing here touches anything. */
+static dx_vise_ui g_vui;
+static volatile LONG g_vui_state;          /* 0 looking for VISE's table, 1 have it, -1 not this run */
+static uint64_t g_vui_since, g_vui_next;   /* g_ticks */
+static struct { uint32_t id; uint64_t icon, next, lost_at, opened_at; int err; } g_app = { 0, 0, 0, 0, 0, -1 };
+static uint64_t g_app_next;                /* GetTickCount64: the next phone look on the script thread */
+static volatile LONG g_app_open;
+static volatile LONG g_app_pick;           /* the DEXTER tile picked again while the app is open (Enter, or A on a pad) */
+
+/* main tick: Enter in the app tracks the next open case file; after the last one, tracking stops.
+ * The phone's home screen keeps the arrow keys (they move off the tile), so the app has this one key. */
+static void app_track_next(const char *how) {
+    if (!g_cfg.code_rule) { dlog("phone app: %s - the code rule is off, there are no case files to track", how); return; }
+    const int from = S.case_sel;
+    int next = -1;
+    for (int i = from + 1; i < DX_CASES; i++)
+        if (S.cases[i].on) { next = i; break; }
+    if (next >= 0) {
+        dlog("phone app: %s - tracking case %d", how, next + 1);
+        case_select(next);
+    } else if (from >= 0) {
+        dlog("phone app: %s - past the last case, tracking stopped", how);
+        case_select(from);
+    } else {
+        dlog("phone app: %s - no open case file to track", how);
+    }
+}
+
+#define NH_PHONE_MODEL_FOR_PED 0xC9C4698B309482AEull   /* MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED: ped -> model */
+#define NH_PED_RIGHT_HAND      0x562E4C2A72A20A2Full   /* ENTITY::_GET_PED_RIGHT_HAND_ENTITY: ped -> entity */
+#define NH_PED_LEFT_HAND       0xECDA45FE2912BC38ull
+#define NH_GET_ENTITY_MODEL    0x6DEF2C9A2589560Cull
+#define NH_RT_ALLOCATE         0x1C97BB4B57671734ull   /* GRAPHICS::_ALLOCATE_RENDER_TARGET: w, h, format, bool -> id */
+#define NH_RT_DEALLOCATE       0xB349B42239365CDFull   /* id */
+#define NH_RT_OF_ENTITY        0x05DB53CE80F94EE6ull   /* HUD::_GET_ENTITY_RENDER_TARGET_ID: entity, 0 -> id */
+#define NH_RT_ON_ENTITY        0x8322B5196D98C143ull   /* GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY: entity, 0, id */
+#define NH_SET_TEXT_RENDER_ID  0xD72A98A81AAF321Eull   /* draw into this target (0: the screen) */
+#define NH_FRAME_COUNT         0x030EFF3E882056A7ull   /* MISC::GET_FRAME_COUNT -> the game's frame number */
+#define NH_DRAW_SPRITE_KEY     0x9F47B86CD5A28148ull   /* GRAPHICS::_DRAW_SCRIPT_SPRITE_WITH_UV: dict key, texture hash,
+                                                          x y w h (centre, 0..1), heading, r g b a, u1 v1 u2 v2 */
+#define DX_APP_PIC  "dexter_phone_app"
+#define DX_RT_W 690   /* the size and format a working mod used on this build */
+#define DX_RT_H 1206
+#define DX_RT_FMT 28  /* RGBA8 */
+
+/* the picture: made on the render thread, given to VISE on the script thread */
+static struct { CRITICAL_SECTION cs; uint8_t px[DX_APP_W * DX_APP_H * 4]; volatile LONG gen, started; } g_pic;
+/* the phone's display (script thread only) */
+static struct {
+    uint64_t ent[2];
+    int rt, was, said_noent, said_up;
+    uint64_t key, look_at, check_at, up_at, up_n;
+    uint32_t tex;
+    LONG gen_up;
+    long frames;
+} g_ph = { { 0, 0 }, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+static DWORD WINAPI app_render_main(LPVOID unused) {
+    (void)unused;
+    static dxg g;
+    static uint8_t buf[DX_APP_W * DX_APP_H * 4];
+    static dx_snap s;
+    if (!dxg_open(&g, DX_APP_W, DX_APP_H)) { dlog("phone app: no GDI canvas for the picture - nothing on the phone"); return 0; }
+    uint32_t last = 0;
+    uint64_t last_at = 0;
+    for (;;) {
+        Sleep(150);
+        if (!g_app_open) { last = 0; continue; }
+        EnterCriticalSection(&g_snap_cs);
+        s = g_snap;
+        LeaveCriticalSection(&g_snap_cs);
+        const uint32_t sig = dx_phone_sig(&s);
+        const uint64_t now = GetTickCount64();
+        if (sig == last && now - last_at < 10000) continue;
+        dxg_render(&g, &s, buf);
+        EnterCriticalSection(&g_pic.cs);
+        memcpy(g_pic.px, buf, sizeof buf);
+        LeaveCriticalSection(&g_pic.cs);
+        InterlockedIncrement(&g_pic.gen);
+        last = sig;
+        last_at = now;
+    }
+}
+
+/* main tick: VISE's game UI table, once */
+static void vise_table_update(void) {
+    if (g_vui_state || !g_cfg.phone_app || g_ticks < g_vui_next) return;
+    g_vui_next = g_ticks + 60;   /* every 2 s */
+    if (!g_vui_since) g_vui_since = g_ticks;
+    HMODULE v = GetModuleHandleW(L"vise_core.dll");
+    dx_vise_get_ui_fn get = v ? (dx_vise_get_ui_fn)(void *)GetProcAddress(v, "vise_core_get_gameui_api") : NULL;
+    dx_vise_ui t;
+    memset(&t, 0, sizeof t);
+    if (get && get(&t, (uint32_t)sizeof t) == 1) {
+        int ok = t.version == 1 && t.available && t.ctx && DX_VISE_HAS(&t, picture_rgba) && DX_VISE_HAS(&t, phone_app_add) &&
+                 DX_VISE_HAS(&t, phone_app_remove) && DX_VISE_HAS(&t, phone_app_poll) && DX_VISE_HAS(&t, phone_is_open) &&
+                 DX_VISE_HAS(&t, phone_selected_app);
+        dlog("phone app: VISE's game UI table v%u, %u bytes, available=%u%s", t.version, t.size, t.available,
+             ok ? "" : " - not the v1 table DEXTER knows: no phone app");
+        g_vui = t;
+        if (ok && !InterlockedExchange(&g_pic.started, 1)) {
+            InitializeCriticalSection(&g_pic.cs);
+            HANDLE th = CreateThread(NULL, 0, app_render_main, NULL, 0, NULL);
+            if (th) CloseHandle(th);
+            else { dlog("phone app: render thread not started - no phone app"); ok = 0; }
+        }
+        InterlockedExchange(&g_vui_state, ok ? 1 : -1);
+        return;
+    }
+    uint64_t waited = (g_ticks - g_vui_since) / 30;
+    const char *why = !v && waited >= 20 ? "VISE is not loaded - no phone app (DEXTER works without it)"
+                    : v && !get ? "vise_core.dll has no vise_core_get_gameui_api (another VISE version?) - no phone app"
+                    : waited >= 180 ? "VISE's game UI table did not come in 180 s - no phone app" : NULL;
+    if (why) {
+        dlog("phone app: %s", why);
+        InterlockedExchange(&g_vui_state, -1);
+    }
+}
+
+/* ---- the phone's display (script thread) ---- */
+static int ph_in_hand(uint64_t ent[2], uint32_t *model_out) {
+    uint64_t me[2], r[4];
+    if (!nat_player(me) || !nat_call(NH_PHONE_MODEL_FOR_PED, me, 2, r)) return 0;
+    const uint32_t model = (uint32_t)r[0];
+    if (model_out) *model_out = model;
+    if (!model) return 0;
+    const uint64_t hand[2] = { NH_PED_RIGHT_HAND, NH_PED_LEFT_HAND };
+    for (int k = 0; k < 2; k++) {
+        uint64_t e[4], m[4];
+        if (!nat_call(hand[k], me, 2, e) || (!e[0] && !e[1])) continue;
+        uint64_t g[2] = { e[0], e[1] };
+        if (nat_call(NH_GET_ENTITY_MODEL, g, 2, m) && (uint32_t)m[0] == model) { ent[0] = e[0]; ent[1] = e[1]; return 1; }
+    }
+    return 0;
+}
+
+static void ph_detach(const char *why) {
+    if (g_ph.rt < 0) return;
+    uint64_t r[4], cur[2] = { 0, 0 };
+    const int same = ph_in_hand(cur, NULL) && cur[0] == g_ph.ent[0] && cur[1] == g_ph.ent[1];
+    if (same && g_ph.was > 0) {
+        uint64_t a[4] = { g_ph.ent[0], g_ph.ent[1], 0, (uint32_t)g_ph.was };
+        nat_call(NH_RT_ON_ENTITY, a, 4, r);
+    }
+    uint64_t id = (uint32_t)g_ph.rt;
+    nat_call(NH_RT_DEALLOCATE, &id, 1, r);
+    dlog("phone app: display given back (%s): the phone's own screen %s, DEXTER's screen %d freed, drawn in %ld frames",
+         why, same && g_ph.was > 0 ? "put back on" : same ? "had none to put back" : "not put back (that phone is gone)", g_ph.rt, g_ph.frames);
+    g_ph.rt = -1;
+    g_ph.ent[0] = g_ph.ent[1] = 0;
+}
+
+static void ph_attach(uint64_t now) {
+    uint64_t ent[2] = { 0, 0 }, r[4];
+    uint32_t model = 0;
+    if (!ph_in_hand(ent, &model)) {
+        g_ph.look_at = now + 500;
+        if (!g_ph.said_noent && now - g_app.opened_at > 3000) {
+            g_ph.said_noent = 1;
+            dlog("phone app: no phone found in the player's hands (phone model 0x%08x) - nothing drawn yet, still looking", model);
+        }
+        return;
+    }
+    uint64_t a[4] = { DX_RT_W, DX_RT_H, DX_RT_FMT, 0 };
+    if (!nat_call(NH_RT_ALLOCATE, a, 4, r) || (int32_t)r[0] <= 0) {
+        dlog("phone app: the game gave no screen to draw on (answer %d) - not drawn this time", (int32_t)r[0]);
+        g_ph.look_at = now + 5000;
+        return;
+    }
+    g_ph.rt = (int32_t)r[0];
+    g_ph.ent[0] = ent[0];
+    g_ph.ent[1] = ent[1];
+    g_ph.frames = 0;
+    uint64_t b[3] = { ent[0], ent[1], 0 };
+    g_ph.was = nat_call(NH_RT_OF_ENTITY, b, 3, r) ? (int32_t)r[0] : -1;
+    if (g_ph.was == g_ph.rt) g_ph.was = -1;
+    uint64_t c[4] = { ent[0], ent[1], 0, (uint32_t)g_ph.rt };
+    const int ok = nat_call(NH_RT_ON_ENTITY, c, 4, r);
+    dlog("phone app: DEXTER's screen %d (%dx%d) put on the phone (model 0x%08x, its own screen %d) ok=%d answer %d",
+         g_ph.rt, DX_RT_W, DX_RT_H, model, g_ph.was, ok, (int32_t)r[0]);
+    g_ph.check_at = now + 1000;
+}
+
+/* while our screen is on the phone: the picture into it, once a game frame (the script thread comes round
+ * many times a frame, and the game draws only 400 script sprites a frame for every script together) */
+static void ph_paint(void) {
+    static uint32_t last_frame;
+    if (g_ph.rt < 0 || !g_ph.key) return;
+    uint64_t r[4], id = (uint32_t)g_ph.rt, zero = 0;
+    if (nat_call(NH_FRAME_COUNT, NULL, 0, r)) {
+        if ((uint32_t)r[0] == last_frame) return;
+        last_frame = (uint32_t)r[0];
+    }
+    if (!nat_call(NH_SET_TEXT_RENDER_ID, &id, 1, r)) return;
+    const uint64_t s[15] = { g_ph.key, g_ph.tex, fcell(0.5f), fcell(0.5f), fcell(1.0f), fcell(1.0f), fcell(0.0f),
+                             255, 255, 255, 255, fcell(0.0f), fcell(0.0f), fcell(1.0f), fcell(1.0f) };
+    nat_call(NH_DRAW_SPRITE_KEY, s, 15, r);
+    nat_call(NH_SET_TEXT_RENDER_ID, &zero, 1, r);
+    g_ph.frames++;
+}
+
+/* the newest picture to VISE (not more than about once a second) */
+static void ph_upload(uint64_t now) {
+    const LONG gen = g_pic.gen;
+    if (!gen || gen == g_ph.gen_up || now - g_ph.up_at < 300) return;
+    static uint8_t px[DX_APP_W * DX_APP_H * 4];
+    EnterCriticalSection(&g_pic.cs);
+    memcpy(px, g_pic.px, sizeof px);
+    LeaveCriticalSection(&g_pic.cs);
+    uint64_t key = 0;
+    const int r = g_vui.picture_rgba(g_vui.ctx, DX_APP_PIC, DX_APP_W, DX_APP_H, px, sizeof px, &key);
+    g_ph.up_at = now;
+    if (r != DX_VISE_OK || !key) {
+        if (g_ph.said_up != r + 100) { g_ph.said_up = r + 100; dlog("phone app: VISE took no picture (%s) - trying again", dx_vise_err(r)); }
+        return;
+    }
+    if (!g_ph.key) dlog("phone app: picture %dx%d given to VISE (key 0x%llx, texture 0x%08x)", DX_APP_W, DX_APP_H,
+                        (unsigned long long)key, dx_joaat(DX_APP_PIC));
+    g_ph.key = key;
+    g_ph.tex = dx_joaat(DX_APP_PIC);
+    g_ph.gen_up = gen;
+    g_ph.up_n++;
+}
+
+static void app_close(const char *why) {
+    if (!g_app_open) return;
+    InterlockedExchange(&g_app_open, 0);
+    if (g_ph.rt >= 0) ph_detach(why);
+    else dlog("phone app: closed (%s) before DEXTER's screen was on the phone", why);
+}
+
+/* script thread (scr_work): VISE makes pictures and the tile only with the game's script TLS */
+static void phone_app_script(uint64_t now) {
+    g_app_next = now + 100;
+    if (!g_cfg.phone_app) {
+        app_close("phone_app=0");
+        if (g_app.id) {
+            int r = g_vui.phone_app_remove(g_vui.ctx, g_app.id);
+            dlog("phone app: tile taken off the phone (%s)", dx_vise_err(r));
+            g_app.id = 0;
+        }
+        return;
+    }
+    if (!g_app.id) {
+        if (now < g_app.next) return;
+        g_app.next = now + 2000;
+        int r = DX_VISE_OK;
+        if (!g_app.icon) {
+            static uint8_t px[DX_APP_ICON * DX_APP_ICON * 4];
+            uint64_t key = 0;
+            dx_phone_icon(px, DX_APP_ICON);
+            r = g_vui.picture_rgba(g_vui.ctx, "dexter_phone_icon", DX_APP_ICON, DX_APP_ICON, px, sizeof px, &key);
+            if (r == DX_VISE_OK && key) {
+                g_app.icon = key;
+                dlog("phone app: icon made (%dx%d, VISE picture 0x%llx)", DX_APP_ICON, DX_APP_ICON, (unsigned long long)key);
+            }
+        }
+        uint32_t id = 0;
+        if (g_app.icon) r = g_vui.phone_app_add(g_vui.ctx, "dexter", "DEXTER", g_app.icon, &id);
+        if (g_app.icon && r == DX_VISE_OK && id) {
+            g_app.id = id;
+            g_app.err = -1;
+            dlog("phone app: DEXTER tile added to the phone's home screen (VISE id 0x%08x) - open the phone and pick it", id);
+        } else if (r != g_app.err) {
+            g_app.err = r;
+            dlog("phone app: %s failed (%s) - trying again every 2 s", g_app.icon ? "adding the tile" : "making the icon",
+                 dx_vise_err(r));
+        }
+        return;
+    }
+    uint32_t picked = 0;
+    int32_t open = 0;
+    const int r = g_vui.phone_app_poll(g_vui.ctx, g_app.id, &picked);
+    g_vui.phone_is_open(g_vui.ctx, &open);
+    if (r == DX_VISE_ERR_NOT_FOUND) {
+        dlog("phone app: VISE no longer has the tile - adding it again");
+        app_close("tile gone");
+        g_app.id = 0;
+        return;
+    }
+    if (r == DX_VISE_OK && picked == g_app.id && open && g_app_open) InterlockedExchange(&g_app_pick, 1);
+    if (r == DX_VISE_OK && picked == g_app.id && open && !g_app_open) {
+        g_app.lost_at = 0;
+        g_app.opened_at = now;
+        g_ph.said_noent = 0;
+        g_ph.look_at = 0;
+        InterlockedExchange(&g_app_open, 1);
+        dlog("phone app: opened");
+    }
+    if (!g_app_open) return;
+    if (!open) { app_close("phone closed"); return; }
+    dx_vise_phone_app sel;
+    memset(&sel, 0, sizeof sel);
+    const int f = g_vui.phone_selected_app(g_vui.ctx, &sel);
+    if (f == DX_VISE_OK && !(sel.custom && sel.id == g_app.id)) { app_close("moved off the DEXTER tile"); return; }
+    if (f == DX_VISE_OK) g_app.lost_at = 0;
+    else if (!g_app.lost_at) g_app.lost_at = now;   /* the home screen has no focus: another screen, or between two */
+    else if (now - g_app.lost_at > 400) { app_close("the phone left its home screen"); return; }
+    ph_upload(now);
+    if (g_ph.rt < 0) {
+        if (g_ph.key && now >= g_ph.look_at) ph_attach(now);
+    } else if (now >= g_ph.check_at) {   /* the phone swapped (another phone, a cutscene): onto the new one */
+        g_ph.check_at = now + 1000;
+        uint64_t cur[2];
+        if (ph_in_hand(cur, NULL) && (cur[0] != g_ph.ent[0] || cur[1] != g_ph.ent[1])) {
+            ph_detach("another phone in the hand");
+            g_ph.look_at = 0;
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- GPS route to the tracked case
+ * While a case is tracked (and you are not on top of it), the satnav draws a route to it like the game's own
+ * routes: the script route form PATH::_START_SCRIPTED_GPS_ROUTE takes (slot, colour, where to), in satnav
+ * slot 2 (0 is the route to the player's own waypoint, 1 the game's missions). The main tick says where to
+ * (g_mbw.gps, with the blips), the script thread asks the game. Off with [rules] gps_route=0. */
+#define NH_GPS_INIT     0x899A7A8AEDA43CE7ull   /* PATH::_INIT_SCRIPTED_GPS_ROUTE_PARAMS(form**): the game's usual values */
+#define NH_GPS_START    0x4099BB3CF947ADCEull   /* PATH::_START_SCRIPTED_GPS_ROUTE(form**) */
+#define NH_GPS_STOP     0xFD65655FBAC675BEull   /* PATH::_STOP_ROUTE_IN_GPS_SLOT(slot) */
+#define NH_GPS_HAS      0xA62271C0366ECBA9ull   /* PATH::_HAS_ROUTE_IN_GPS_SLOT(slot) -> bool */
+#define NH_GPS_LENGTH   0x8831E3130CC3E2F3ull   /* PATH::_GET_ROUTE_LENGTH_IN_GPS_SLOT(slot) -> m */
+#define NH_GPS_PENDING  0x985F76BAEAD4B959ull   /* PATH::_IS_PENDING_ROUTE_IN_GPS_SLOT(slot) -> bool */
+#define NH_GPS_SHOW     0x6EE1E720B7892B16ull   /* PATH::_SET_ROUTE_IN_GPS_SLOT_ENABLED(slot, on) */
+#define GPS_SLOT        2
+#define GPS_KIND_PLACE  0x97EAD593B2EF6F44ull   /* "where to" is a place (no entity) */
+#define GPS_COLOUR      0x0490DEB3u             /* color_objective, the game's own routes' */
+typedef struct { uint64_t a, b, hash; } gps_kind;   /* the command reads the hash only */
+static const gps_kind k_gps_form = { 0, 0, 0 }, k_gps_place = { 0, 0, GPS_KIND_PLACE };
+static _Alignas(16) uint8_t g_gps_form[0x80];
+static _Alignas(16) struct { uint64_t pad; const gps_kind *kind; float place[4]; uint64_t ent[2], spare[2]; } g_gps_to;   /* place on a 16-byte line */
+static struct { int live, told, fails; uint32_t key; dx_vec3 p; uint64_t at, look; } g_gps;
+
+static int gps_slot_call(uint64_t hash, int on, uint64_t r[4]) {
+    uint64_t a[2] = { GPS_SLOT, (uint64_t)on };
+    return nat_call(hash, a, hash == NH_GPS_SHOW ? 2 : 1, r);
+}
+
+static void gps_stop(const char *why) {
+    uint64_t r[4];
+    if (!g_gps.live) return;
+    gps_slot_call(NH_GPS_STOP, 0, r);
+    g_gps.live = 0;
+    dlog("gps: route off (%s)", why);
+}
+
+static void gps_start(dx_vec3 p, uint64_t now) {
+    uint64_t r[4], form = (uint64_t)(uintptr_t)g_gps_form, a = (uint64_t)(uintptr_t)&form;
+    memset(g_gps_form, 0, sizeof g_gps_form);
+    *(const gps_kind **)g_gps_form = &k_gps_form;
+    if (!nat_call(NH_GPS_INIT, &a, 1, r)) { dlog("gps: the route form could not be filled - no route"); g_gps.fails = 99; return; }
+    memset(&g_gps_to, 0, sizeof g_gps_to);
+    g_gps_to.kind = &k_gps_place;
+    g_gps_to.place[0] = p.x; g_gps_to.place[1] = p.y; g_gps_to.place[2] = p.z;
+    *(uint32_t *)(g_gps_form + 0x08) = GPS_SLOT;
+    *(uint32_t *)(g_gps_form + 0x1c) = GPS_COLOUR;
+    *(uint64_t *)(g_gps_form + 0x28) = 0;
+    *(uint64_t *)(g_gps_form + 0x30) = (uint64_t)(uintptr_t)&g_gps_to.kind;
+    if (!nat_call(NH_GPS_START, &a, 1, r)) { dlog("gps: the route command was refused - no route"); g_gps.fails = 99; return; }
+    gps_slot_call(NH_GPS_SHOW, 1, r);
+    g_gps.live = 1;
+    g_gps.told = 0;
+    g_gps.p = p;
+    g_gps.at = now;
+    g_gps.look = now + 2000;
+    dlog("gps: route asked for to (%.1f %.1f %.1f), satnav slot %d", p.x, p.y, p.z, GPS_SLOT);
+}
+
+/* script thread, twice a second */
+static void gps_sync(uint64_t now) {
+    char why[32];
+    if (InterlockedCompareExchange(&g_mbw.lock, 1, 0) != 0) return;
+    const int want = g_mbw.gps_on;
+    const dx_vec3 p = g_mbw.gps_p;
+    const uint32_t key = g_mbw.gps_key;
+    memcpy(why, g_mbw.gps_why, sizeof why);
+    InterlockedExchange(&g_mbw.lock, 0);
+    why[sizeof why - 1] = 0;
+    if (!want) {
+        gps_stop(why[0] ? why : "not wanted");
+        g_gps.fails = 0;
+        return;
+    }
+    if (key != g_gps.key) g_gps.fails = 0;   /* another case */
+    if (g_gps.fails >= 3) return;   /* the game gave no route three times for this target: left alone */
+    if (!g_gps.live || key != g_gps.key || (dx_dist(p, g_gps.p) > 40.0f && now - g_gps.at > 5000)) {
+        g_gps.key = key;
+        if (g_gps.live) {   /* the old route out of the slot first */
+            uint64_t r[4];
+            gps_slot_call(NH_GPS_STOP, 0, r);
+            g_gps.live = 0;
+        }
+        gps_start(p, now);
+        return;
+    }
+    if (g_gps.told || now < g_gps.look) return;
+    uint64_t has[4], pend[4], len[4];
+    g_gps.look = now + 2000;
+    gps_slot_call(NH_GPS_HAS, 0, has);
+    gps_slot_call(NH_GPS_PENDING, 0, pend);
+    if (has[0] & 0xff) {
+        gps_slot_call(NH_GPS_LENGTH, 0, len);
+        float m;
+        uint32_t bits = (uint32_t)len[0];
+        memcpy(&m, &bits, 4);   /* a float */
+        dlog("gps: the satnav has the route, %.0f m (%.1f s after asking)", m, (now - g_gps.at) / 1000.0);
+        g_gps.told = 1;
+        g_gps.fails = 0;
+    } else if (!(pend[0] & 0xff) && now - g_gps.at > 6000) {
+        dlog("gps: no route %llu s after asking (none being worked out) - %s", (unsigned long long)(now - g_gps.at) / 1000,
+             ++g_gps.fails >= 3 ? "giving up on this target" : "asking again");
+        gps_stop("no route came");
+    }
+}
+
 static void scr_work(uint64_t thr) {
     uint64_t now = GetTickCount64();
-    pin_note(thr, now);
-    if (pin_pick(now))   /* the old owner ended: its blips went with it */
-        for (int k = 0; k < MB_N; k++) g_mb[k].h = 0;
+    int pi = pin_note(thr, now);
+    if (now - g_pin_t[pi].hd_at > 2000) {   /* does the game give this thread a handler? (needs its context) */
+        uint32_t t2 = 0;
+        g_pin_t[pi].hd = g_get_handler && scr_ctx(thr, &t2) && g_get_handler() != 0;
+        g_pin_t[pi].hd_at = now;
+    }
+    if (pin_pick(now))   /* new owner: the old owner's blips are removed from the new thread (if they still exist) */
+        for (int k = 0; k < MB_N; k++) { if (g_mb[k].h) g_mb_orphan[k] = g_mb[k].h; g_mb[k].h = 0; }
     if (thr != g_pin.thr || !g_nat_ready || !natives()) return;
-    if (g_sj_tail == g_sj_head && now < g_scr.next) return;
+    if (g_sj_tail == g_sj_head && now < g_scr.next && !(g_vui_state == 1 && (now >= g_app_next || g_ph.rt >= 0))) return;
     uint32_t ttid = 0;
     if (!scr_ctx(thr, &ttid)) {   /* a pinned thread that never has the context: drop it, pick another */
         if (++g_scr.bad >= 20) {
@@ -3594,6 +4360,15 @@ static void scr_work(uint64_t thr) {
         return;
     }
     g_scr.bad = 0;
+    if (!g_get_handler || !g_get_handler()) {   /* lost its handler (the script is ending): no native here */
+        static int told;
+        if (told++ < 5) dlog("script hook: thread 0x%llx has no script handler now - nothing called on it, picking another", (unsigned long long)thr);
+        for (int k = 0; k < MB_N; k++) { if (g_mb[k].h) g_mb_orphan[k] = g_mb[k].h; g_mb[k].h = 0; }   /* removed from the next thread */
+        g_pin.lost_at = now;
+        for (int i = 0; i < PIN_N; i++) if (g_pin_t[i].thr == thr) g_pin_t[i].hits = 0;
+        g_pin.thr = 0; g_pin.pick_at = 0;
+        return;
+    }
     if (!g_scr.logged) {
         uint64_t vt = 0;
         rd(thr, &vt, 8);
@@ -3601,8 +4376,23 @@ static void scr_work(uint64_t thr) {
              (unsigned long long)thr, (unsigned long long)(vt - g_base), ttid, (long long)g_scr_calls);
         g_scr.logged = 1;
     }
+    for (int k = 0; k < MB_N; k++) {   /* blips left by the last thread: a thread that only waited keeps them, so take them off */
+        if (!g_mb_orphan[k]) continue;
+        uint64_t a = g_mb_orphan[k], re[4] = { 0 }, r[4];
+        int had = nat_call(NH_SCR_DOES_BLIP_EXIST, &a, 1, re) && (re[0] & 0xff), ok = 0, still = 0;
+        if (had) {
+            uint64_t cell[2] = { g_mb_orphan[k], 0 }, pa = (uint64_t)(uintptr_t)cell;
+            ok = nat_call(NH_SCR_REMOVE_BLIP, &pa, 1, r);
+            still = nat_call(NH_SCR_DOES_BLIP_EXIST, &a, 1, re) && (re[0] & 0xff);
+        }
+        dlog("blip %s 0x%llx of the last thread: %s", k_mb_name[k], (unsigned long long)g_mb_orphan[k],
+             !had ? "already gone" : still ? "REMOVE_BLIP did not take it off (a double stays)" : ok ? "removed" : "remove failed");
+        g_mb_orphan[k] = 0;
+    }
     sj_drain();
-    if (now >= g_scr.next) { g_scr.next = now + 500; mb_sync(now); }
+    if (g_vui_state == 1 && now >= g_app_next) phone_app_script(now);
+    if (g_ph.rt >= 0) ph_paint();
+    if (now >= g_scr.next) { g_scr.next = now + 500; mb_sync(now); gps_sync(now); }
 }
 
 /* main tick, every 2 min while the script hook is on: what the hook saw */
@@ -3644,6 +4434,14 @@ static int install_script_hook(void) {
         return 0;
     }
     if (!rd(thunk, t, 5) || memcmp(t, want_thunk, 5)) { dlog("script hook: thunk 0x%x is not jmp interp - not patching", RVA_SCR_THUNK); return 0; }
+    {
+        static const uint8_t want_gh[] = { 0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x74, 0x24, 0x2C, 0x48, 0x89, 0xF1, 0xE8, 0xDE, 0xD0, 0x50, 0x04,
+                                           0x8B, 0x0E, 0xE8, 0x87, 0xD1, 0x50, 0x04, 0x48, 0x85, 0xC0, 0x74, 0x0D, 0x48, 0x8B, 0x80, 0x78, 0x03, 0x00, 0x00 };
+        if (site_ok(RVA_GET_CUR_HANDLER, want_gh, sizeof want_gh, "GetCurrentScriptHandler")) {
+            g_get_handler = (get_handler_fn)(uintptr_t)(g_base + RVA_GET_CUR_HANDLER);
+            dlog("script hook: threads are checked with the game's GetCurrentScriptHandler");
+        } else dlog("script hook: GetCurrentScriptHandler not found - no script thread is used (no blips, no script jobs)");
+    }
     uint8_t *st = alloc_near(cs);
     if (!st) { dlog("script hook: no free page within 2GB"); return 0; }
     int64_t srel = (int64_t)(uintptr_t)st - (int64_t)(cs + 5);
@@ -3737,6 +4535,19 @@ static int game_foreground(void) {
 #define ACTION_GAP 12   /* ticks, ~0.4 s between two J presses */
 static void poll_keys(void) {
     int fg = game_foreground();
+    {   /* the phone app's Enter: the key itself, or the phone's own pick of the tile (one press gives both) */
+        static int prev_enter;
+        static uint64_t acted_at;
+        const int enter = fg && (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
+        const int edge = enter && !prev_enter;
+        const int pick = InterlockedExchange(&g_app_pick, 0) != 0;
+        prev_enter = enter;
+        if ((edge || pick) && g_app_open && !g_menu_open && GetTickCount64() - g_app.opened_at > 400 &&
+            (!acted_at || g_ticks - acted_at > 12)) {   /* not the press that opened the app */
+            acted_at = g_ticks;
+            app_track_next(edge ? "Enter" : "tile picked again");
+        }
+    }
     for (int i = 0; i < DX_K_COUNT; i++) {
         int down = fg && (GetAsyncKeyState(g_cfg.keys[i]) & 0x8000) != 0;
         int edge = down && !S.prev_keys[i];
@@ -3932,7 +4743,9 @@ static void tick(void) {
         dlog("menu action %ld", pa);
         run_action((int)pa);
     }
+    g_stage = "vise_table"; vise_table_update(); g_stage = "tick";
     toast_pump();
+    game_hint_pump();
     if (g_ticks % 5 == 0 || pa) make_hint();
     publish();
 }
@@ -4290,7 +5103,7 @@ static DWORD WINAPI init_thread(LPVOID unused) {
         InterlockedExchange(&g_native_state, DX_NATIVE_HOOKED);
         InterlockedExchange(&g_hooked, 1);
         dlog("native mode: hooked, ticking on the game thread");
-        if (install_script_hook()) install_text_hook();
+        if (install_script_hook()) start_text_hook();
         nat_build();
         CloseHandle(CreateThread(NULL, 0, clock_thread, NULL, 0, NULL));
     } else {

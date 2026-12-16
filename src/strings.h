@@ -15,7 +15,7 @@ enum {
     /* tabs */
     STR_TAB_STATUS, STR_TAB_TARGET, STR_TAB_CARRY, STR_TAB_LEVEL, STR_TAB_MARKET, STR_TAB_HISTORY, STR_TAB_SETTINGS,
     /* common words */
-    STR_ON, STR_OFF, STR_NONE_UP, STR_NONE, STR_ACTIVE, STR_YES_UP, STR_ENTER_TWICE,
+    STR_ON, STR_OFF, STR_NONE_UP, STR_NONE, STR_ACTIVE, STR_YES_UP, STR_ENTER_TWICE, STR_APP_HINT,
     /* bag states */
     STR_BAG_GROUND, STR_BAG_HAND, STR_BAG_THROWN, STR_BAG_TRUNK, STR_BAG_BOAT, STR_BAG_LAKE,
     /* menu corners */
@@ -105,7 +105,7 @@ static const wchar_t *const k_str_tr[STR_COUNT] = {
     [STR_TAB_MARKET] = L"MARKET", [STR_TAB_HISTORY] = L"GEÇMİŞ", [STR_TAB_SETTINGS] = L"AYAR",
 
     [STR_ON] = L"AÇIK", [STR_OFF] = L"KAPALI", [STR_NONE_UP] = L"YOK", [STR_NONE] = L"yok", [STR_ACTIVE] = L"AKTİF",
-    [STR_YES_UP] = L"VAR", [STR_ENTER_TWICE] = L"Enter (2 kez)",
+    [STR_YES_UP] = L"VAR", [STR_ENTER_TWICE] = L"Enter (2 kez)", [STR_APP_HINT] = L"sıradaki dosyayı takip et",
 
     [STR_BAG_GROUND] = L"YERDE", [STR_BAG_HAND] = L"ELDE", [STR_BAG_THROWN] = L"ATILDI", [STR_BAG_TRUNK] = L"BAGAJDA",
     [STR_BAG_BOAT] = L"TEKNEDE", [STR_BAG_LAKE] = L"GÖLDE",
@@ -277,7 +277,7 @@ static const wchar_t *const k_str_en[STR_COUNT] = {
     [STR_TAB_MARKET] = L"MARKET", [STR_TAB_HISTORY] = L"HISTORY", [STR_TAB_SETTINGS] = L"SETTINGS",
 
     [STR_ON] = L"ON", [STR_OFF] = L"OFF", [STR_NONE_UP] = L"NONE", [STR_NONE] = L"none", [STR_ACTIVE] = L"ACTIVE",
-    [STR_YES_UP] = L"YES", [STR_ENTER_TWICE] = L"Enter (twice)",
+    [STR_YES_UP] = L"YES", [STR_ENTER_TWICE] = L"Enter (twice)", [STR_APP_HINT] = L"track the next file",
 
     [STR_BAG_GROUND] = L"GROUND", [STR_BAG_HAND] = L"HAND", [STR_BAG_THROWN] = L"THROWN", [STR_BAG_TRUNK] = L"TRUNK",
     [STR_BAG_BOAT] = L"BOAT", [STR_BAG_LAKE] = L"LAKE",

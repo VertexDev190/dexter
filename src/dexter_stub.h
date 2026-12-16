@@ -84,4 +84,44 @@ static inline int dx_text_stub_build(uint8_t *p, const uint8_t orig8[8], uint64_
     memcpy(p + DX_TXT_ENT_OFF, &entries, 8);
     return o;
 }
+
+/* Where a 5-byte jmp rel32 placed at `at` goes; 0 when b is not one. */
+static inline uint64_t dx_jmp_rel32_target(uint64_t at, const uint8_t b[5]) {
+    if (b[0] != 0xE9) return 0;
+    int32_t r;
+    memcpy(&r, b + 1, 4);
+    return at + 5 + (uint64_t)(int64_t)r;
+}
+
+/* In front of another hook's 5-byte jmp (VISE's: it checks the function's original bytes, so it must
+ * patch them first). Our labels are answered as above; every other label goes on to where that jmp
+ * went, with all registers as they came (an 8-byte nop stands in for the original bytes, which that
+ * hook moved to its own trampoline). */
+static inline int dx_text_stub_build_chain(uint8_t *p, uint64_t chain_to, uint64_t entries, uint32_t base) {
+    static const uint8_t nop8[8] = { 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 };   /* nop dword [rax+rax*1+0] */
+    return dx_text_stub_build(p, nop8, chain_to, entries, base);
+}
+
+/* The 8 bytes written over the function: jmp rel32 to the stub, then bytes 5..7 as they are (never run;
+ * under VISE's jmp [rip+0] they are the start of its detour's address, which a thread still on the old
+ * jmp reads, so they must stay). 0 when the stub is out of rel32 range. */
+static inline int dx_text_jmp8(uint8_t out[8], const uint8_t cur[8], uint64_t fn, uint64_t stub) {
+    int64_t rel = (int64_t)stub - (int64_t)(fn + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) return 0;
+    int32_t r32 = (int32_t)rel;
+    out[0] = 0xE9;
+    memcpy(out + 1, &r32, 4);
+    out[5] = cur[5]; out[6] = cur[6]; out[7] = cur[7];
+    return 1;
+}
+
+/* VISE 0.6.2's InlineHook over the 16-byte prologue: jmp [rip+0], its detour's address, two nops.
+ * Returns the detour when it lies in [lo, hi) (vise_core.dll), else 0. */
+static inline uint64_t dx_vise_inline_detour(const uint8_t b[16], uint64_t lo, uint64_t hi) {
+    static const uint8_t jmp_abs[6] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    uint64_t d;
+    if (memcmp(b, jmp_abs, 6) || b[14] != 0x90 || b[15] != 0x90) return 0;
+    memcpy(&d, b + 6, 8);
+    return d >= lo && d < hi ? d : 0;
+}
 #endif

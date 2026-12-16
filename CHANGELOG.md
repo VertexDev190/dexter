@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.0-beta — 2026-12-16
+
+### A DEXTER app in the phone, a GPS route, and blips that stay put
+
+- **DEXTER app in the phone (with VISE).** A red-and-black **DEXTER tile** on the game phone's home screen. Pick it and the phone's own display shows the menu's case files tab: the Code rows (rule, suspicion, detective, blood), every open case with its sin, pay and distance, and the one you are tracking in red. Enter in the app tracks the next open case (after the last one, tracking stops); the arrow keys stay the phone's. Moving off the tile or closing the phone gives the display back. `[rules] phone_app=0` takes it out.
+- **GPS route to the tracked case.** While a case is tracked, the satnav draws a route to it, follows the person when they move 40 m, and goes when you get within 35 m or stop tracking. `[rules] gps_route=0` turns it off.
+- **DEXTER's messages show in the game's own hint box** (top left), so they are seen in full screen and with the HUD off. The next job step shows there too when it changes and every 45 s. `[rules] game_hints=0` turns it off.
+- Hint box fix: the game takes the time in seconds, not milliseconds; the first message stayed up for hours and every later one waited behind it.
+- **Works next to VISE.** Both hook the game's text lookup; with VISE loaded, DEXTER waits for VISE's hook and goes in front of it, so VISE's game UI and DEXTER's blip names both work.
+- **Case blips fixed:** they were missing while only the detective's showed, some did not follow the person, some pointed at open sea, and there was one extra per blip. No more double markers (a script thread counts as ended only after 15 s unseen).
+- Nobody on a boat or in the water becomes a case.
+- **Crash fixed** when the script thread DEXTER works in ended during a long drive (the next thread had no script handler); threads without a handler are never used now, and DEXTER picks the script thread that has run longest.
+- After a script thread ends a new one is always picked; before, map blips, kept case people and detective orders could stop for the rest of the session.
+- **The game clock is read from the game's own clock**: no more entering the time in the menu.
+
 ## 0.10.1-beta — 2026-12-15
 
 ### Map blips and the detective fixed
