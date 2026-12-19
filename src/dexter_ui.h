@@ -10,8 +10,8 @@
 #include "dexter_logic.h"
 #include "strings.h"
 
-#define DX_VERSION_W L"v0.9.0-beta"
-#define DX_VERSION_A "0.9.0-beta"
+#define DX_VERSION_W L"v0.12.0-beta"
+#define DX_VERSION_A "0.12.0-beta"
 
 enum { DX_K_MENU, DX_K_HUD, DX_K_TELEPORT, DX_K_ROOM, DX_K_ROOM_GPS, DX_K_VEHICLE, DX_K_TARGET, DX_K_ACTION, DX_K_COUNT };
 
@@ -21,12 +21,13 @@ enum {
     DX_A_SET_POLICE, DX_A_CLOCK_SCAN, DX_A_CLOCK_0 /* .. +5 */,
     DX_A_CLK_H = DX_A_CLOCK_0 + 6, DX_A_CLK_M, DX_A_CANCEL, DX_A_SKIP_NIGHT,
     DX_A_BUY_GEAR /* .. +3 */, DX_A_BRIBE_BUY = DX_A_BUY_GEAR + 4, DX_A_BRIBE_USE, DX_A_BUY_TIME, DX_A_BUY_CLEANER, DX_A_BUY_INSURE,
-    DX_A_BUY_WEAPON, DX_A_SET_LANG, DX_A_CASE_0 /* .. +2 */, DX_A_SET_CODE = DX_A_CASE_0 + DX_CASES, DX_A_BUY_LOOK
+    DX_A_BUY_WEAPON, DX_A_SET_LANG, DX_A_CASE_0 /* .. +2 */, DX_A_SET_CODE = DX_A_CASE_0 + DX_CASES, DX_A_BUY_LOOK,
+    DX_A_BUY_M99, DX_A_SET_VOICE
 };
 
 enum { DX_NATIVE_SEARCH, DX_NATIVE_HOOKED, DX_NATIVE_READONLY };
 enum { DX_CORPSE_NONE, DX_CORPSE_ALIVE, DX_CORPSE_DEAD, DX_CORPSE_BAGGED };
-enum { DX_LB_GUILTY, DX_LB_BLOOD, DX_LB_TRUNK, DX_LB_DET };   /* world labels besides SHRED */
+enum { DX_LB_GUILTY, DX_LB_BLOOD, DX_LB_TRUNK, DX_LB_DET, DX_LB_SLEEP, DX_LB_ROOM };   /* world labels besides SHRED */
 
 typedef struct {
     int native_state;
@@ -66,7 +67,13 @@ typedef struct {
     float case_ped_dist, det_dist, det_far_s;
     int look_left;   /* police look away: seconds left, 0 off */
     struct { int on, sin, tier, known; float stalk, dist; char name[24]; } cases[DX_CASES];   /* dist: to the area centre */
-    int lab_n; struct { int kind; dx_vec3 pos; } labs[4];
+#define DX_LABS 6
+    int lab_n; struct { int kind; dx_vec3 pos; } labs[DX_LABS];
+    dx_slide slides[DX_SLIDES_SHOWN]; int slide_n, slide_total;   /* newest first; total: in the file */
+    int m99, m99_left;   /* needles; seconds the sleeper has left, 0 none */
+    int room_ready, slide_rank, bay_bags, bay_found, inner_voice;
+    int app_page;   /* the phone app: DX_APP_FILES, DX_APP_BOX */
+    int app_keys, app_cur;   /* 1: the arrow keys are the app's; the file its cursor is on, -1 none */
     int keys[DX_K_COUNT];
 } dx_snap;
 
@@ -186,6 +193,22 @@ static void dx_corpse_text(const dx_snap *s, wchar_t *out, size_t n) {
 }
 
 /* ------------------------------------------------------------- rows */
+static const wchar_t *dx_sin_text(int sin) {
+    static const int id[DX_SIN_COUNT] = { STR_SIN_0, STR_SIN_1, STR_SIN_2, STR_SIN_3, STR_SIN_4, STR_SIN_5 };
+    return S(id[sin >= 0 && sin < DX_SIN_COUNT ? sin : 0]);
+}
+
+static const wchar_t *dx_rank_text(int rank) {
+    static const int id[DX_RANKS + 1] = { STR_NONE, STR_RANK_1, STR_RANK_2, STR_RANK_3 };
+    return S(id[rank >= 0 && rank <= DX_RANKS ? rank : 0]);
+}
+
+/* a slide's date the way the language writes it */
+static void dx_slide_date(const dx_slide *s, wchar_t *out, int cap) {
+    if (dx_lang_cur == DX_LANG_TR) dx_wfmt(out, cap, L"%.2hs.%.2hs.%.4hs", s->date + 8, s->date + 5, s->date);
+    else dx_wfmt(out, cap, L"%hs", s->date);
+}
+
 static dx_row *dx_row_add(dx_row *r, int *n, int kind, int action, const wchar_t *label) {
     if (*n >= DX_MAX_ROWS) return &r[DX_MAX_ROWS - 1];
     dx_row *x = &r[(*n)++];
@@ -238,6 +261,8 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
         x = DX_VAL(STR_L_KILLROOM);
         if (s->room_set) dx_wfmt(x->value, 64, S(STR_V_ROOM_SET), s->room_dist);
         else dx_wfmt(x->value, 64, L"%ls", S(STR_NONE_UP));
+        x = DX_VAL(STR_L_PLASTIC);
+        dx_wfmt(x->value, 64, L"%ls", s->room_ready ? S(STR_V_PLASTIC_ON) : S(STR_NONE));
         dx_act(r, &n, s, DX_A_ROOM_SET, S(STR_A_ROOM_SET));
         dx_act(r, &n, s, DX_A_ROOM_GPS, S(STR_A_ROOM_GPS));
         DX_SEC(STR_SEC_COUNTER);
@@ -330,7 +355,6 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
                                      : s->blood == 1 ? S(STR_V_BLOOD_SPOT) : S(STR_V_BLOOD_NONE));
         DX_SEC(STR_SEC_CASES);
         if (!s->code_rule) { DX_VAL(STR_V_CODE_OFF); break; }
-        static const int sin_id[DX_SIN_COUNT] = { STR_SIN_0, STR_SIN_1, STR_SIN_2, STR_SIN_3, STR_SIN_4, STR_SIN_5 };
         for (int i = 0; i < DX_CASES; i++) {
             wchar_t l[48];
             if (!s->cases[i].on) {
@@ -339,8 +363,7 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
                 dx_wfmt(x->value, 64, L"%ls", S(STR_V_CASE_EMPTY));
                 continue;
             }
-            int sn = s->cases[i].sin >= 0 && s->cases[i].sin < DX_SIN_COUNT ? s->cases[i].sin : 0;
-            dx_wfmt(l, 48, L"%hs · %ls", s->cases[i].name, S(sin_id[sn]));
+            dx_wfmt(l, 48, L"%hs · %ls", s->cases[i].name, dx_sin_text(s->cases[i].sin));
             x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_CASE_0 + i, l);
             if (i == s->case_sel) dx_wfmt(x->value, 64, S(STR_V_CASE_SEL), s->cases[i].dist);
             else dx_wfmt(x->value, 64, S(STR_V_CASE), dx_case_pay[s->cases[i].tier & 3], s->cases[i].dist);
@@ -447,7 +470,7 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
             dx_wfmt(l, 48, L"%ls · %ls", dx_gear_text(g), dx_gear_desc(g));
             x = dx_row_add(r, &n, (s->gear >> g) & 1 ? DX_ROW_VALUE : DX_ROW_ACTION, DX_A_BUY_GEAR + g, l);
             if ((s->gear >> g) & 1) dx_wfmt(x->value, 64, L"%ls", S(STR_ACTIVE));
-            else dx_wfmt(x->value, 64, L"$%d", dx_gear_price[g]);
+            else dx_wfmt(x->value, 64, L"$%d", dx_price(dx_gear_price[g], s->slide_rank));
         }
         DX_SEC(STR_SEC_WEAPON);
         x = DX_VAL(STR_L_WEAPON_NOW);
@@ -456,7 +479,7 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
             wchar_t l[48];
             dx_wfmt(l, 48, S(STR_L_UPGRADE_TO), dx_weapon_text(s->weapon + 1));
             x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_BUY_WEAPON, l);
-            dx_wfmt(x->value, 64, L"$%d", dx_weapon_price[s->weapon]);
+            dx_wfmt(x->value, 64, L"$%d", dx_price(dx_weapon_price[s->weapon], s->slide_rank));
         } else {
             x = DX_VAL(STR_L_UPGRADE);
             dx_wfmt(x->value, 64, L"%ls", S(STR_V_TOP));
@@ -464,24 +487,26 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
         x = DX_VAL(STR_L_EFFECT);
         dx_wfmt(x->value, 64, S(STR_V_EFFECT), dx_weapon_hp_pct[s->weapon], dx_weapon_wit_pct[s->weapon]);
         DX_SEC(STR_SEC_SUPPLIES);
+        x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_BUY_M99, S(STR_A_M99));
+        dx_wfmt(x->value, 64, S(STR_V_M99), dx_price(DX_PRICE_M99, s->slide_rank), s->m99, DX_M99_MAX);
         x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_BRIBE_BUY, S(STR_A_BRIBE_BUY));
-        dx_wfmt(x->value, 64, S(STR_V_BRIBE_BUY), DX_PRICE_BRIBE, s->bribes);
+        dx_wfmt(x->value, 64, S(STR_V_BRIBE_BUY), dx_price(DX_PRICE_BRIBE, s->slide_rank), s->bribes);
         x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_BRIBE_USE, S(STR_A_BRIBE_USE));
         if (s->bribes <= 0) dx_wfmt(x->value, 64, L"%ls", S(STR_V_NO_ENVELOPE));
         else if (s->wanted_cur > 0) dx_wfmt(x->value, 64, S(STR_V_BRIBE_STARS), s->wanted_cur);
         else dx_wfmt(x->value, 64, L"%ls", S(STR_V_NOT_WANTED));
         x = dx_row_add(r, &n, s->look_left ? DX_ROW_VALUE : DX_ROW_ACTION, DX_A_BUY_LOOK, S(STR_A_LOOKAWAY));
         if (s->look_left) dx_wfmt(x->value, 64, S(STR_V_LOOK_LEFT), s->look_left / 60, s->look_left % 60);
-        else dx_wfmt(x->value, 64, L"$%d", DX_PRICE_LOOK);
+        else dx_wfmt(x->value, 64, L"$%d", dx_price(DX_PRICE_LOOK, s->slide_rank));
         x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_BUY_TIME, S(STR_A_BUY_TIME));
-        if (s->cyc_on && s->time_left >= 0) dx_wfmt(x->value, 64, L"$%d%ls", DX_PRICE_TIME, s->extra_min ? S(STR_V_BOUGHT) : L"");
-        else dx_wfmt(x->value, 64, S(STR_V_NO_JOB_PRICE), DX_PRICE_TIME);
+        if (s->cyc_on && s->time_left >= 0) dx_wfmt(x->value, 64, L"$%d%ls", dx_price(DX_PRICE_TIME, s->slide_rank), s->extra_min ? S(STR_V_BOUGHT) : L"");
+        else dx_wfmt(x->value, 64, S(STR_V_NO_JOB_PRICE), dx_price(DX_PRICE_TIME, s->slide_rank));
         x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_BUY_CLEANER, S(STR_A_CLEANER));
-        if (s->cyc_on) dx_wfmt(x->value, 64, L"$%d", DX_PRICE_CLEANER);
-        else dx_wfmt(x->value, 64, S(STR_V_NO_JOB_PRICE), DX_PRICE_CLEANER);
+        if (s->cyc_on) dx_wfmt(x->value, 64, L"$%d", dx_price(DX_PRICE_CLEANER, s->slide_rank));
+        else dx_wfmt(x->value, 64, S(STR_V_NO_JOB_PRICE), dx_price(DX_PRICE_CLEANER, s->slide_rank));
         x = dx_row_add(r, &n, s->insured ? DX_ROW_VALUE : DX_ROW_ACTION, DX_A_BUY_INSURE, S(STR_A_INSURE));
         if (s->insured) dx_wfmt(x->value, 64, L"%ls", S(STR_ACTIVE));
-        else dx_wfmt(x->value, 64, L"$%d", DX_PRICE_INSURE);
+        else dx_wfmt(x->value, 64, L"$%d", dx_price(DX_PRICE_INSURE, s->slide_rank));
         break;
     case 6:
         DX_SEC(STR_SEC_RECORDS);
@@ -494,6 +519,22 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
         dx_wfmt(x->value, 64, L"$%d", s->best_pay);
         x = DX_VAL(STR_L_EARNED);
         dx_wfmt(x->value, 64, L"$%d", s->earned);
+        x = DX_VAL(STR_L_BAY);
+        dx_wfmt(x->value, 64, S(s->bay_found >= DX_BAY_NAME ? STR_V_BAY_NAMED : STR_V_BAY), s->bay_found, s->bay_bags);
+        DX_SEC(STR_SEC_SLIDES);
+        x = DX_VAL(STR_L_SLIDES);
+        if (s->slide_total) dx_wfmt(x->value, 64, S(STR_V_SLIDES), s->slide_total);
+        else dx_wfmt(x->value, 64, L"%ls", S(STR_NONE));
+        x = DX_VAL(STR_L_RANK);
+        if (s->slide_rank >= DX_RANKS) dx_wfmt(x->value, 64, S(STR_V_RANK_TOP), dx_rank_text(s->slide_rank), dx_rank_off[DX_RANKS]);
+        else dx_wfmt(x->value, 64, S(STR_V_RANK_NEXT), dx_rank_text(s->slide_rank), dx_rank_need[s->slide_rank < 0 ? 0 : s->slide_rank]);
+        for (int i = 0; i < s->slide_n; i++) {
+            wchar_t l[48], dt[16];
+            dx_wfmt(l, 48, L"%hs · %ls", s->slides[i].name, dx_sin_text(s->slides[i].sin));
+            x = dx_row_add(r, &n, DX_ROW_VALUE, 0, l);
+            dx_slide_date(&s->slides[i], dt, 16);
+            dx_wfmt(x->value, 64, L"%ls", dt);
+        }
         DX_SEC(STR_SEC_VICTIMS);
         if (!s->hist_n) DX_VAL(STR_L_NO_RECORDS);
         for (int i = 0; i < s->hist_n; i++) {
@@ -518,6 +559,8 @@ static int dx_rows(const dx_snap *s, int tab, dx_row *r) {
         dx_wfmt(x->value, 64, L"%ls", dx_pos_name(s->menu_pos));
         x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_SET_HUD, S(STR_L_HUD));
         dx_wfmt(x->value, 64, L"%ls", dx_onoff(s->hud_on));
+        x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_SET_VOICE, S(STR_L_VOICE));
+        dx_wfmt(x->value, 64, L"%ls", dx_onoff(s->inner_voice));
         DX_SEC(STR_SEC_RULES);
         x = dx_row_add(r, &n, DX_ROW_ACTION, DX_A_SET_NIGHT, S(STR_L_NIGHT_ONLY));
         dx_wfmt(x->value, 64, L"%ls (%02d-%02d)", dx_onoff(s->night_only), s->night_start, s->night_end);

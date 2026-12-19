@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.12.0-beta — 2026-12-19
+
+### The needle, the room and the slide box
+
+- **Blood slides.** After the SHRED of someone from a case file, the next J takes a slide, before the bags. The slide box, with the name, sin and date, is in the HISTORY tab and in the phone app. Saved in `mods\dexter_slides.txt`. Innocents give no slide; one not taken before the job ends is lost.
+- **M99 needle.** From behind an identified person, J puts them to sleep for 5 minutes; then into the car, to the room, and finished there, all with J. $400 in the market, the first one is free. The move into the room is checked and has three ways to get them out of a car (F3 uses it too).
+- **Plastic in the room.** J at the room's point lays it; a SHRED on it leaves no blood and pays +$400.
+- **K picks the identified person first** when they are within 25 m.
+- **Rain washes the scene**, and a slide you did not take with it.
+- **Bags thrown near the shore are found** later: news, suspicion, and in the end a name in the press.
+- **Slide ranks** at 5, 10 and 20 slides: cash and a market discount.
+- **Inner voice**, with a switch in SETTINGS.
+- **Arrow keys in the phone app.** ↑/↓ pick a case, Enter tracks it or lets it go, → opens the slide box, ← goes back (box, files, the phone's home screen). The phone does not get these keys while the app is open. With a pad, A goes through the cases and the box one by one.
+- **Crash while using the phone app:** the app's picture was replaced while the game could still be drawing the old one. Two pictures now take turns, and neither it nor the phone screen is touched until the game is done with it.
+- One Enter in the phone app no longer counts twice (it skipped every other case when the game ran at 60 fps).
+- **F3 (to the room) now works on someone who sits in a car.** Before, the game ignored the teleport and they stayed in the seat.
+- The menu and the log show the right version (they still said 0.9.0-beta).
+
 ## 0.11.0-beta — 2026-12-16
 
 ### A DEXTER app in the phone, a GPS route, and blips that stay put

@@ -59,6 +59,10 @@ int wmain(int argc, wchar_t **argv) {
     s.cases[1].on = 1; s.cases[1].sin = DX_SIN_KILLER; s.cases[1].tier = 3; s.cases[1].dist = 38; s.cases[1].stalk = 12.4f; strcpy(s.cases[1].name, "Daria Castell");
     s.cases[2].on = 0;
     s.st_done = 3; s.st_late = 1; s.st_best = 312; s.st_avg = 455;
+    s.slide_n = s.slide_total = 2;
+    s.slides[0] = (dx_slide){ "2026-12-19", "Silas Teague", DX_SIN_KILLER, "23:14" };
+    s.slides[1] = (dx_slide){ "2026-12-18", "Nico Teague", DX_SIN_TRAFFICKER, "01:40" };
+    s.m99 = 1; s.room_ready = 1; s.slide_rank = 2; s.bay_found = 4; s.bay_bags = 1; s.inner_voice = 1;
     s.hist_n = 2;
     dx_wfmt(s.hist[0], 96, L"2026-12-13 23:41 | SLAY | sure 06:12 | tanik 0 | oyun saati 23:10 | oda -2768,-6496");
     dx_wfmt(s.hist[1], 96, L"2026-12-13 22:05 | GEC KALDI | sure 10:00 | tanik 3 | oyun saati 01:20 | oda -2768,-6496");

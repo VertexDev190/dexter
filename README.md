@@ -19,7 +19,7 @@ On first start DEXTER writes `mods\dexter.ini` (settings, keys, progress) and `m
 On the first start the language follows Windows: Turkish Windows starts in Turkish, any other in English.
 To change it later: the menu row **SETTINGS > DİL / LANGUAGE** (applies at once), or `lang=en` / `lang=tr` under `[hud]` in `dexter.ini`.
 
-With [VISE](https://github.com/letilav0/VISE) (written against VISE 0.6.2), the game's phone gets a **DEXTER app**, red on black. Open the phone and pick the DEXTER tile on its home screen: the phone's own display shows the menu's case files tab, the Code rows (rule, suspicion, detective, blood), every open case with its sin, pay and distance, and the one you are tracking in red. Enter in the app tracks the next open case (after the last one, tracking stops); the arrow keys stay the phone's. Moving off the tile or closing the phone gives the display back. `[rules] phone_app=0` in `dexter.ini` takes it out. Without VISE the app is skipped and everything else works.
+With [VISE](https://github.com/letilav0/VISE) (written against VISE 0.6.2), the game's phone gets a **DEXTER app**, red on black. Open the phone and pick the DEXTER tile on its home screen: the phone's own display shows the menu's case files tab, the Code rows (rule, suspicion, detective, blood), every open case with its sin, pay and distance, and the one you are tracking in red. **Keys in the app:** ↑/↓ pick a case, Enter tracks it or lets it go, → opens the **blood slide box**, ← goes back (box, files, the phone's home screen). The phone does not see these keys while the app is open. With a pad, A on the tile goes through the cases and the box one by one. Moving off the tile or closing the phone gives the display back. `[rules] phone_app=0` in `dexter.ini` takes it out. Without VISE the app is skipped and everything else works.
 
 DEXTER works next to VISE: both hook the game's text lookup; with VISE loaded, DEXTER waits for VISE's hook and goes in front of it, so VISE's game UI and DEXTER's blip names both work. `dexter.log` says which way it went (`text hook:` lines).
 
@@ -44,7 +44,7 @@ All keys can be changed in `dexter.ini` under `[keys]`. The host's own keys (F5�
 ## The loop
 
 1. **Set the room.** Stand where the work happens and press F4.
-2. **Pick a target.** K selects the nearest NPC. The clock starts.
+2. **Pick a target.** K selects the identified person near you, else the one you look at or the nearest NPC. The clock starts.
 3. **Bring it in.** Seat it in the car (End) or teleport (F3), and finish it in the room.
 4. **SHRED.** J at the body turns it into 4 bags.
 5. **Move the bags.** Pick up, load the trunk, drive to the lake, load the boat.
@@ -65,6 +65,14 @@ Witnesses who see you within 20 m call the police, so work at night and keep you
 - **Case files (CASES tab).** Up to 3 files at a time: a name, a sin, a reward and a search circle on the map. Each file is a real person somewhere in the city. Pick one to track; with the **Code rule** on, killing anyone who is not on the board halves the pay, costs $300 and adds suspicion.
 - **Stalking.** Inside the circle, stay 12–45 m from the right person for 20 s without being seen. The trail meter only fills near the real one, so it works as hot/cold. Once identified, a **GUILTY** label appears over their head and the file pays +$300 more. If they turn and see you within 20 m, you lose trail and gain suspicion.
 - **Blood.** SHRED leaves blood at the scene, the first trunk load leaves blood in the trunk. Press J next to it for 4 s to clean. Blood still there when the job ends costs $150 and suspicion each.
+- **Blood slides.** Kill someone from a case file and their blood is worth a slide. The first J after the SHRED takes the slide, before the bags; once the bags are off the spot, J cleans the blood. Each slide keeps the name, the sin and the date; see the box in the HISTORY tab or in the phone app. Innocents give none, and a slide not taken before the job ends (or before the second target's SHRED) is lost. All of them are in `mods\dexter_slides.txt`.
+- **M99 needle.** $400 in the market, 5 at most, the first one is free. Walk up to an identified person (or your target) **from behind** and press J: they sleep for 5 minutes, without a shot. J next to a car puts them in the back, J near your room carries them in, J in the room finishes it. If they face you, the needle is seen (+5 suspicion) and not used. If they wake up, +10.
+- **The room on plastic.** J at the room's point lays plastic (5 s). The next SHRED there leaves no blood and pays +$400. The slide can still be taken. One kill per plastic.
+- **K picks the identified person first** when one is within 25 m; press it again for someone else.
+- **Rain** washes the scene in about a minute and a half (not indoors). A slide you did not take goes with it.
+- **The bay.** A bag thrown less than 120 m (by boat) from where you loaded the boat may be found 4–8 minutes later: news and suspicion. After 4 the press has a name for you.
+- **Slide ranks.** 5 slides: Careful, +$1000. 10: Collector, +$2500 and 10% off in the market. 20: Archivist, +$6000 and 20% off.
+- **Inner voice.** Short thoughts at the right moments. SETTINGS tab or `[rules] inner_voice=0` turns it off.
 - **Suspicion and the detective.** Witnesses, late jobs, innocents and blood raise suspicion (0–100); clean jobs lower it. At 100 a detective tails your next job. Stay 200 m away for 20 s to lose him. If he is within 8 m for 3 s while you carry evidence, the job burns: −$1000 and the police.
 - **Begging, police look away.** An identified suspect raises their hands and begs when you walk up to them. Market: **Police look away** ($2500) keeps your wanted level at 0 for 5 minutes; not while you are wanted. K picks the person the game says you are aiming at, if any.
 - **Map blips.** Each open case file shows a named marker that follows the person (the search area only if the person cannot be found), and the detective shows as a red blip that follows him. They are made on a game script thread (see Credits); `[rules] map_blips=0` in the ini turns them off.
@@ -140,10 +148,18 @@ Hepsi `dexter.ini` içindeki `[keys]` bölümünden değiştirilebilir.
 - **DOSYA sekmesi:** 3 dosya; her biri şehirde gerçek bir kişi. Birini takibe al, bölgesi haritada işaretlenir. Kod kuralı açıkken dosyada olmayan birini öldürmek ödemeyi yarıya indirir, −$300 ve şüphe getirir.
 - **İz sürme:** Bölgede doğru kişiye 12–45 m mesafede 20 sn görünmeden kal. Sayaç sadece gerçek kişinin yakınında dolar (sıcak/soğuk). Dolunca başının üstünde **SUÇLU** yazar ve dosya +$300 fazla öder.
 - **Kan:** SHRED olay yerinde, ilk bagaj yüklemesi bagajda kan bırakır. Yanında 4 sn J ile temizle. İş bittiğinde kalan her iz −$150 ve şüphe.
+- **Kan lamı:** Dosyadaki birini öldürünce kanından lam alabilirsin. SHRED'den sonraki ilk J lamı alır, torbalar ondan sonra gelir; torbaları oradan kaldırınca J kanı temizler. Lam isim, suç ve tarihle kutuya girer; kutu GEÇMİŞ sekmesinde ve telefon uygulamasında. Masumdan lam çıkmaz. İş bitmeden (ya da ikinci hedefin SHRED'inden önce) almazsan kaybolur. Hepsi `mods\dexter_slides.txt` içinde.
+- **M99 iğnesi:** Markette $400, en fazla 5 tane, ilki bedava. Tanıdığın kişiye (ya da hedefine) **arkadan** yaklaşıp J'ye bas: 5 dakika sessizce uyur. Yanında araba varken J arkaya koyar, odana yakınken J içeri taşır, odada J işi bitirir. Sana bakıyorsa iğneyi görür (şüphe +5), iğne harcanmaz. Uyanırsa şüphe +10.
+- **Naylonlu oda:** Oda noktasında J naylon serer (5 sn). Orada yapılan sonraki SHRED kan bırakmaz ve +$400 öder. Lam yine alınır. Her naylon bir kişilik.
+- **K önce tanıdığın kişiyi seçer** (25 m içindeyse). Başkası için bir daha bas.
+- **Yağmur** olay yerindeki kanı yaklaşık bir buçuk dakikada temizler (bina içinde değil). Almadığın lam da gider.
+- **Körfez:** Tekneye yüklediğin yerden 120 m uzaklaşmadan atılan torba 4–8 dakika sonra bulunabilir: haber ve şüphe. 4 torbadan sonra basın sana isim takar.
+- **Lam unvanları:** 5 lam Titiz, +$1000. 10 lam Koleksiyoncu, +$2500 ve markette %10 indirim. 20 lam Arşivci, +$6000 ve %20 indirim.
+- **İç ses:** Doğru anlarda kısa düşünceler. AYAR sekmesinden ya da `[rules] inner_voice=0` ile kapanır.
 - **Şüphe ve dedektif:** Şüphe 100 olunca sıradaki işte bir dedektif peşine düşer. 20 sn boyunca 200 m uzak dur, ekersin. Kanıt üzerindeyken 8 m'de 3 sn yakalarsa iş yanar: −$1000 ve polis.
 - **Yalvarma, polis görmezden gelsin:** Tanınmış şüpheli yanına gelince ellerini kaldırıp yalvarır. Market: **Polis görmezden gelsin** ($2500) 5 dakika aranma seviyeni 0 tutar; aranırken alınamaz. K, oyunun nişan aldığın kişi dediği kişiyi seçer. Bu kısım PandaMart'ın (Leering, MIT) bulgularına dayanır.
 - **Harita işaretleri:** Açık her dosyanın kişisinin üstünde, onu takip eden ve adını taşıyan bir işaret (kişi bulunamazsa arama bölgesinde), dedektifin üstünde de onu takip eden kırmızı bir işaret görünür. Kapatmak için ini'de `[rules] map_blips=0`.
-- **Telefon uygulaması (VISE ile):** VISE kuruluysa telefonun ana ekranında kırmızı-siyah bir **DEXTER uygulaması** var. Telefonu aç, DEXTER kutucuğunu seç: telefonun kendi ekranında menüdeki DOSYA sekmesi görünür; Kod satırları (kural, şüphe, dedektif, kan izi), her açık dosya suçu, ödülü ve uzaklığıyla, takip ettiğin dosya kırmızı. Uygulamada Enter sıradaki açık dosyayı takibe alır (sonuncudan sonra takip kapanır); ok tuşları telefonun. Kutucuktan çıkınca ya da telefonu kapatınca ekran telefona geri verilir. Kapatmak için ini'de `[rules] phone_app=0`. VISE yoksa uygulama atlanır, diğer her şey çalışır.
+- **Telefon uygulaması (VISE ile):** VISE kuruluysa telefonun ana ekranında kırmızı-siyah bir **DEXTER uygulaması** var. Telefonu aç, DEXTER kutucuğunu seç: telefonun kendi ekranında menüdeki DOSYA sekmesi görünür; Kod satırları (kural, şüphe, dedektif, kan izi), her açık dosya suçu, ödülü ve uzaklığıyla, takip ettiğin dosya kırmızı. **Uygulamadaki tuşlar:** ↑/↓ dosya seçer, Enter takibe alır ya da bırakır, → **kan lamı kutusunu** açar, ← geri gider (kutu, dosyalar, telefonun ana ekranı). Uygulama açıkken telefon bu tuşları görmez. Gamepad'de kutucukta A, dosyaları ve kutuyu sırayla gezer. Kutucuktan çıkınca ya da telefonu kapatınca ekran telefona geri verilir. Kapatmak için ini'de `[rules] phone_app=0`. VISE yoksa uygulama atlanır, diğer her şey çalışır.
 - **GPS rotası:** Bir dosyayı takip ederken navigasyon ona (haritadaki işaretine) yol çizer; vardığında ya da takibi bırakınca kalkar. Kapatmak için `[rules] gps_route=0`.
 
 **Bilinen kısıtlar:**

@@ -78,12 +78,43 @@ static int dxp_is_case(const dx_row *r) {
     return r->kind == DX_ROW_ACTION && r->action >= DX_A_CASE_0 && r->action < DX_A_CASE_0 + DX_CASES;
 }
 
+/* the slide box: one card a slide, a strip of glass with a drop of blood, then the name, the sin and the date */
+static void dxp_box(const dx_vise_draw *d, const dx_snap *s, float x, float y, float w, float bottom, float k) {
+    static const dx_rgba glass = {0.74f, 0.81f, 0.84f, 1.0f}, frost = {0.92f, 0.94f, 0.95f, 1.0f}, blood = {0.58f, 0.01f, 0.03f, 1.0f};
+    const float pad = 12 * k, iw = w - 2 * pad, gw = 54 * k, gh = 20 * k, ch = 46 * k;
+    wchar_t v[96], dt[16];
+    if (!s->slide_total) {
+        dxp_text(d, x + w * 0.5f, y + 40 * k, S(STR_V_SLIDES_NONE), 1.1f * k, dxp_white, DX_VISE_ALIGN_CENTER, iw);
+        dxp_text(d, x + w * 0.5f, y + 64 * k, S(STR_V_SLIDES_HOW), 0.8f * k, dxp_grey, DX_VISE_ALIGN_CENTER, iw);
+        return;
+    }
+    dx_wfmt(v, 96, S(STR_V_SLIDES), s->slide_total);
+    dxp_text(d, x + w - pad, y + 2 * k, v, 0.84f * k, dxp_white, DX_VISE_ALIGN_RIGHT, iw * 0.35f);
+    if (s->slide_rank > 0) dx_wfmt(v, 96, L"%ls · %ls", S(STR_L_SLIDES), dx_rank_text(s->slide_rank));
+    else dx_wfmt(v, 96, L"%ls", S(STR_L_SLIDES));
+    dxp_text(d, x + pad, y + 2 * k, v, 0.84f * k, dxp_grey, DX_VISE_ALIGN_LEFT, iw * 0.6f);
+    y += 24 * k;
+    for (int i = 0; i < s->slide_n && y + ch <= bottom; i++) {
+        const float gx = x + pad + 8 * k, gy = y + (ch - gh) * 0.5f, tx = gx + gw + 10 * k, tw = x + w - pad - 8 * k - tx;
+        dxp_rect(d, x + pad, y, iw, ch, dxp_card, 7 * k);
+        dxp_rect(d, gx, gy, gw, gh, glass, 2 * k);
+        dxp_rect(d, gx, gy, 13 * k, gh, frost, 2 * k);              /* the end you write on */
+        dxp_rect(d, gx + 27 * k, gy + 3 * k, 14 * k, 14 * k, blood, 7 * k);
+        dx_wfmt(v, 96, L"%hs", s->slides[i].name);
+        dxp_text(d, tx, y + 5 * k, v, 0.95f * k, dxp_white, DX_VISE_ALIGN_LEFT, tw);
+        dx_slide_date(&s->slides[i], dt, 16);
+        dx_wfmt(v, 96, L"%ls · %ls", dx_sin_text(s->slides[i].sin), dt);
+        dxp_text(d, tx, y + 25 * k, v, 0.8f * k, dxp_pink, DX_VISE_ALIGN_LEFT, tw);
+        y += ch + 6 * k;
+    }
+}
+
 /* The app inside the phone screen rect (x, y, w, h, viewport pixels). Every mark stays inside it. */
 static void dx_phone_draw(const dx_vise_draw *d, const dx_snap *s, float x, float y, float w, float h) {
     if (!d || !d->draw_rect || !d->draw_text || !d->draw_line || w < 60 || h < 120) return;
     const float k = dxp_unit(h), pad = 12 * k, rad = 16 * k, iw = w - 2 * pad;
     dx_row rows[DX_MAX_ROWS];
-    const int n = dx_rows(s, DX_APP_TAB, rows);
+    const int n = dx_rows(s, DX_APP_TAB, rows), box = s->app_page == DX_APP_BOX;
     wchar_t v[96];
 
     dxp_rect(d, x, y, w, h, dxp_bg, rad);
@@ -97,7 +128,7 @@ static void dx_phone_draw(const dx_vise_draw *d, const dx_snap *s, float x, floa
     const float cash_w = dxp_width(d, v, 1.0f * k);
     dxp_text(d, x + w - pad, y + 12 * k, v, 1.0f * k, dxp_white, DX_VISE_ALIGN_RIGHT, 0);
     dxp_text(d, x + pad, y + 6 * k, L"DEXTER", 1.6f * k, dxp_white, DX_VISE_ALIGN_LEFT, iw - cash_w - 8 * k);
-    dxp_text(d, x + pad, y + 36 * k, S(STR_SEC_CASES), 0.8f * k, dxp_pink, DX_VISE_ALIGN_LEFT, iw);
+    dxp_text(d, x + pad, y + 36 * k, S(box ? STR_SEC_SLIDES : STR_SEC_CASES), 0.8f * k, dxp_pink, DX_VISE_ALIGN_LEFT, iw);
 
     /* footer: level, game clock */
     const float fh = 26 * k, fy = y + h - fh;
@@ -111,13 +142,22 @@ static void dx_phone_draw(const dx_vise_draw *d, const dx_snap *s, float x, floa
         dxp_text(d, x + w - pad, fy + 5 * k, v, 0.78f * k, dxp_grey, DX_VISE_ALIGN_RIGHT, 0);
     }
 
-    /* the one key the app has, above the footer: Enter tracks the next file (dexter.c: app_track_next) */
+    /* above the footer: the app's keys, or what Enter does now when the arrows are not the app's (dexter.c: app_next) */
     float body_end = fy;
-    int any_case = 0;
-    for (int i = 0; i < DX_CASES; i++) any_case |= s->code_rule && s->cases[i].on;   /* rule off: no file list */
-    if (any_case) {
+    if (s->app_keys) {
+        const int c = s->app_cur, any = s->code_rule && c >= 0 && c < DX_CASES && s->cases[c].on;
+        const float hy = fy - 24 * k;
+        dxp_rect(d, x, hy, w, 1 * k, dxp_edge, 0);
+        dxp_text(d, x + w * 0.5f, hy + 4 * k, S(box ? STR_APP_KEYS_BOX : !any ? STR_APP_KEYS_NONE : c == s->case_sel ? STR_APP_KEYS_ON
+                                                : STR_APP_KEYS), 0.78f * k, dxp_pink, DX_VISE_ALIGN_CENTER, iw);
+        body_end = hy;
+    } else {
+        int on[DX_CASES], nsel, npage;
+        for (int i = 0; i < DX_CASES; i++) on[i] = s->code_rule && s->cases[i].on;   /* rule off: no file list */
+        dx_app_next(on, s->case_sel, s->app_page, &nsel, &npage);
         const float hb = 24 * k, hy = fy - hb, ks = 0.78f * k;
-        const wchar_t *key = L"ENTER", *what = S(STR_APP_HINT);
+        const wchar_t *key = L"ENTER", *what = S(npage == DX_APP_BOX ? STR_APP_HINT_BOX : !box ? STR_APP_HINT
+                                                 : s->code_rule && s->case_sel >= 0 ? STR_APP_HINT_STOP : STR_APP_HINT_BACK);
         const float kw = dxp_width(d, key, ks), gap = 8 * k;
         const float ww = fminf(dxp_width(d, what, ks), iw - kw - gap);
         const float hx = x + (w - kw - gap - ww) * 0.5f;
@@ -131,7 +171,8 @@ static void dx_phone_draw(const dx_vise_draw *d, const dx_snap *s, float x, floa
     float cy = y + hh + 8 * k;
     const float bottom = body_end - 6 * k;
     int in_cases = 0;
-    for (int i = 0; i < n; i++) {
+    if (box) dxp_box(d, s, x, cy, w, bottom, k);
+    for (int i = 0; !box && i < n; i++) {
         const dx_row *r = &rows[i];
         const int card = in_cases && (dxp_is_case(r) || (r->kind == DX_ROW_VALUE && r->value[0]));
         const float need = r->kind == DX_ROW_SECTION ? 27 * k : card ? 52 * k : 22 * k;
@@ -151,6 +192,8 @@ static void dx_phone_draw(const dx_vise_draw *d, const dx_snap *s, float x, floa
             const float ch = 46 * k;
             dxp_rect(d, x + pad, cy, iw, ch, tracked ? dxp_card_on : dxp_card, 7 * k);
             if (tracked) dxp_rect(d, x + pad, cy, 4 * k, ch, dxp_red, 0);
+            if (s->app_keys && on && r->action - DX_A_CASE_0 == s->app_cur && d->draw_rect_outline)   /* the cursor */
+                d->draw_rect_outline(d->ctx, x + pad, cy, iw, ch, dxp_white.r, dxp_white.g, dxp_white.b, 1.0f, 7 * k, 2 * k);
             dxp_text(d, x + pad + 10 * k, cy + 5 * k, r->label, 0.95f * k, on ? dxp_white : dxp_dim,
                      DX_VISE_ALIGN_LEFT, iw - 18 * k);
             dxp_text(d, x + pad + 10 * k, cy + 25 * k, r->value, 0.8f * k, tracked ? dxp_pink : on ? dxp_grey : dxp_dim,
@@ -212,7 +255,13 @@ static uint32_t dx_phone_sig(const dx_snap *s) {
         for (const wchar_t *p = rows[i].value; *p; p++) DXP_MIX(*p);
     }
     DXP_MIX(s->cash); DXP_MIX(s->level); DXP_MIX(s->case_sel); DXP_MIX(s->clock_ok); DXP_MIX(s->hh * 60 + s->mm);
-    DXP_MIX(dx_lang_cur);
+    DXP_MIX(dx_lang_cur); DXP_MIX(s->app_page); DXP_MIX(s->slide_total); DXP_MIX(s->slide_rank);
+    DXP_MIX(s->app_keys); DXP_MIX(s->app_cur);
+    for (int i = 0; i < s->slide_n; i++) {
+        for (const char *p = s->slides[i].name; *p; p++) DXP_MIX(*p);
+        for (const char *p = s->slides[i].date; *p; p++) DXP_MIX(*p);
+        DXP_MIX(s->slides[i].sin);
+    }
 #undef DXP_MIX
     return h;
 }

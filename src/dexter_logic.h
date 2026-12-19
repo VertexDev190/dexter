@@ -824,6 +824,204 @@ static inline int dx_det_step(dx_det *d, float dist, int evidence, float dt) {
 #define DX_CLEAN_SECS  4
 #define DX_BLOOD_PEN   150
 
+/* ------------------------------------------------------------ blood slides
+ * Dexter's trophies: a drop of blood of every closed case file, taken with the action key at the scene
+ * before the blood is cleaned. One line a slide in mods\dexter_slides.txt: "date | name | sin | game clock". */
+#define DX_SLIDES_SHOWN 8   /* the newest ones, in the menu and the phone */
+typedef struct { char date[11], name[24]; int sin; char clock[6]; } dx_slide;
+
+static inline int dx_slide_put(char *out, size_t n, size_t *o, const char *s) {
+    for (; *s; s++) { if (*o + 1 >= n) return 0; out[(*o)++] = *s; }
+    out[*o] = 0;
+    return 1;
+}
+
+/* the file's line without its end; 0 when it does not fit or the sin is unknown */
+static inline int dx_slide_format(const dx_slide *s, char *out, size_t n) {
+    size_t o = 0;
+    if (!n || s->sin < 0 || s->sin >= DX_SIN_COUNT) return 0;
+    return dx_slide_put(out, n, &o, s->date) && dx_slide_put(out, n, &o, " | ") && dx_slide_put(out, n, &o, s->name) &&
+           dx_slide_put(out, n, &o, " | ") && dx_slide_put(out, n, &o, dx_sin_name[s->sin]) && dx_slide_put(out, n, &o, " | ") &&
+           dx_slide_put(out, n, &o, s->clock);
+}
+
+/* one field up to " | " or the end; 0 when it is empty or longer than cap - 1 */
+static inline int dx_slide_field(const char **p, char *out, size_t cap) {
+    size_t o = 0;
+    const char *s = *p;
+    while (*s && *s != '\r' && *s != '\n' && !(s[0] == ' ' && s[1] == '|' && s[2] == ' ')) {
+        if (o + 1 >= cap) return 0;
+        out[o++] = *s++;
+    }
+    out[o] = 0;
+    *p = *s == ' ' ? s + 3 : s;
+    return o > 0;
+}
+
+/* a line of the file; 0 (and nothing to use) when it is not a slide */
+static inline int dx_slide_parse(const char *line, dx_slide *s) {
+    char sin[24];
+    if (!dx_slide_field(&line, s->date, sizeof s->date) || !dx_slide_field(&line, s->name, sizeof s->name) ||
+        !dx_slide_field(&line, sin, sizeof sin) || !dx_slide_field(&line, s->clock, sizeof s->clock)) return 0;
+    for (int i = 0; i < 10; i++)
+        if (i == 4 || i == 7 ? s->date[i] != '-' : s->date[i] < '0' || s->date[i] > '9') return 0;
+    for (s->sin = 0; s->sin < DX_SIN_COUNT; s->sin++) {
+        const char *a = dx_sin_name[s->sin], *b = sin;
+        while (*a && *a == *b) { a++; b++; }
+        if (*a == *b) return 1;
+    }
+    return 0;
+}
+
+/* Enter in the phone app: the next open case file, after the last one the slide box (what is tracked stays
+ * tracked), then the files again with nothing tracked. on[]: files that can be tracked. */
+enum { DX_APP_FILES, DX_APP_BOX };
+static inline void dx_app_next(const int on[DX_CASES], int sel, int page, int *sel_out, int *page_out) {
+    *page_out = DX_APP_FILES;
+    *sel_out = -1;
+    if (page == DX_APP_BOX) return;
+    for (int i = sel + 1; i < DX_CASES; i++)
+        if (on[i]) { *sel_out = i; return; }
+    *sel_out = sel;
+    *page_out = DX_APP_BOX;
+}
+
+/* The app with the keyboard (dexter_keys.h): up/down pick a file, Enter tracks it or lets it go, right is the
+ * slide box, left goes back: box -> files -> the phone's home screen. */
+enum { DX_AK_UP, DX_AK_DOWN, DX_AK_LEFT, DX_AK_RIGHT, DX_AK_ENTER };
+enum { DX_AD_NONE, DX_AD_MOVED, DX_AD_TOGGLE, DX_AD_LEAVE };
+
+/* the file the cursor is on: where it was, else the tracked one, else the first open one, -1 none */
+static inline int dx_app_cur(const int on[DX_CASES], int cur, int sel) {
+    if (cur >= 0 && cur < DX_CASES && on[cur]) return cur;
+    if (sel >= 0 && sel < DX_CASES && on[sel]) return sel;
+    for (int i = 0; i < DX_CASES; i++) if (on[i]) return i;
+    return -1;
+}
+
+static inline int dx_app_key(const int on[DX_CASES], int sel, int key, int *cur, int *page) {
+    *cur = dx_app_cur(on, *cur, sel);
+    if (*page == DX_APP_BOX) {
+        if (key != DX_AK_LEFT) return DX_AD_NONE;
+        *page = DX_APP_FILES;
+        return DX_AD_MOVED;
+    }
+    if (key == DX_AK_LEFT) return DX_AD_LEAVE;
+    if (key == DX_AK_RIGHT) { *page = DX_APP_BOX; return DX_AD_MOVED; }
+    if (*cur < 0) return DX_AD_NONE;
+    if (key == DX_AK_ENTER) return DX_AD_TOGGLE;
+    for (int d = key == DX_AK_UP ? -1 : 1, i = *cur + d; i >= 0 && i < DX_CASES; i += d)
+        if (on[i]) { *cur = i; return DX_AD_MOVED; }
+    return DX_AD_NONE;
+}
+
+/* One Enter in the phone app arrives twice: the key at once, and the phone's own pick of the tile about 0.3 s
+ * later (log 2026-12-19: 281 and 375 ms). The pick counts only when no key came just before it (a pad). */
+#define DX_APP_PICK_MS 1000
+static inline int dx_app_press(int edge, int pick, uint64_t now, uint64_t *key_at) {
+    if (edge) { *key_at = now; return 1; }
+    return pick && (!*key_at || now - *key_at > DX_APP_PICK_MS);
+}
+
+/* Two pictures take turns on the phone: the game's render thread is some frames behind the script that draws,
+ * and VISE frees a picture's old texture the moment it is replaced, so a picture is written only after it has
+ * been off the screen for a while, and shown only some frames after it was written. */
+#define DX_PIC_REST_FRAMES 30   /* off the screen before it is written (or a screen before it is freed) */
+#define DX_PIC_REST_MS     500
+#define DX_PIC_NEW_FRAMES  4    /* written before it is shown */
+#define DX_PIC_NEW_MS      60
+typedef struct { uint32_t frame; uint64_t ms; int on; } dx_mark;   /* when something last happened; on 0: never */
+static inline int dx_mark_past(const dx_mark *m, uint32_t frame, uint64_t ms, uint32_t frames, uint32_t wait_ms) {
+    return !m->on || (frame - m->frame >= frames && ms - m->ms >= wait_ms);
+}
+
+/* ------------------------------------------------------------ M99 needle
+ * From behind an identified person (or the target) goes down without a sound; into a car, to the room, finished there. */
+#define DX_PRICE_M99   400
+#define DX_M99_MAX     5
+#define DX_M99_RANGE   1.8f
+#define DX_M99_DOT    -0.2f    /* dot(their forward, direction to you) above this: they see it coming */
+#define DX_M99_SECS    300     /* asleep for this long (real seconds) */
+#define DX_M99_BODY    2.5f    /* you <-> the sleeping body */
+#define DX_SUS_WOKE    10
+#define DX_ROOM_RANGE  8.0f    /* this close to the room's point counts as in the room */
+#define DX_ROOM_DOOR   25.0f   /* you <-> the room, to carry them in from the car */
+#define DX_ROOM_LAY    4.0f    /* you <-> the room's point, to lay the plastic */
+#define DX_ROOM_SECS   5
+#define DX_ROOM_PAY    400     /* a kill on the plastic */
+enum { DX_MS_AWAKE, DX_MS_DOWN, DX_MS_CAR };
+enum { DX_M_NONE, DX_M_INJECT, DX_M_FRONT, DX_M_LOAD, DX_M_UNLOAD, DX_M_FINISH };
+typedef struct {
+    int needles, state, behind, car_near, room_set;
+    float dist, body_room, you_room;   /* you <-> them, them <-> room, you <-> room */
+} dx_m_in;
+static inline int dx_m99_what(const dx_m_in *c) {
+    switch (c->state) {
+    case DX_MS_AWAKE:
+        if (c->needles <= 0 || c->dist < 0 || c->dist > DX_M99_RANGE) return DX_M_NONE;
+        return c->behind ? DX_M_INJECT : DX_M_FRONT;
+    case DX_MS_DOWN:
+        if (c->dist < 0 || c->dist > DX_M99_BODY) return DX_M_NONE;
+        if (c->room_set && c->body_room <= DX_ROOM_RANGE) return DX_M_FINISH;
+        return c->car_near ? DX_M_LOAD : DX_M_NONE;
+    case DX_MS_CAR: return c->room_set && c->you_room <= DX_ROOM_DOOR ? DX_M_UNLOAD : DX_M_NONE;
+    default: return DX_M_NONE;
+    }
+}
+
+/* did the move to the room work: near it, and either out of the car or clearly somewhere else than before
+ * (the car may stand right next to the room) */
+static inline int dx_arrived(float room_dist, float moved, int seated) {
+    return room_dist >= 0 && room_dist < 3.5f && (!seated || moved > 1.5f);
+}
+
+/* ------------------------------------------------------------ rain washes the scene */
+#define DX_RAIN_MIN   0.15f   /* below this it is not raining */
+#define DX_WASH_SECS  90.0f   /* in heavy rain; a drizzle takes longer */
+/* share of the blood that is gone after dt more seconds (1 = all) */
+static inline float dx_wash(float done, float rain, float dt) {
+    if (!(rain >= DX_RAIN_MIN) || !(dt > 0)) return done;
+    float k = rain * 2.0f;   /* 0.5 and up is heavy */
+    if (k > 1.0f) k = 1.0f;
+    done += dt * k / DX_WASH_SECS;
+    return done > 1.0f ? 1.0f : done;
+}
+
+/* ------------------------------------------------------------ bags near the shore are found */
+#define DX_DEEP_DIST   120.0f  /* boat's way from where it was loaded: from here on a bag stays down */
+#define DX_BAY_MIN_S   240     /* a shallow bag turns up 4-8 minutes later */
+#define DX_BAY_MAX_S   480
+#define DX_BAY_NAME    4       /* this many found: the press has a name for you */
+#define DX_SUS_BAG     8
+#define DX_SUS_BAG_NAMED 12
+static inline int dx_bag_shallow(float travel) { return !(travel >= DX_DEEP_DIST); }
+static inline int dx_bay_sus(int found) { return found >= DX_BAY_NAME ? DX_SUS_BAG_NAMED : DX_SUS_BAG; }
+
+/* ------------------------------------------------------------ what a full box is worth */
+#define DX_RANKS 3
+static const int dx_rank_need[DX_RANKS] = { 5, 10, 20 };        /* slides */
+static const int dx_rank_cash[DX_RANKS] = { 1000, 2500, 6000 };
+static const int dx_rank_off[DX_RANKS + 1] = { 0, 0, 10, 20 };  /* market discount, percent, by rank */
+static inline int dx_slide_rank(int slides) {
+    int r = 0;
+    while (r < DX_RANKS && slides >= dx_rank_need[r]) r++;
+    return r;
+}
+static inline int dx_price(int price, int rank) {
+    if (rank < 0) rank = 0;
+    if (rank > DX_RANKS) rank = DX_RANKS;
+    return price * (100 - dx_rank_off[rank]) / 100;
+}
+
+/* ------------------------------------------------------------ the inner voice */
+enum { DX_VO_TRAIL, DX_VO_KNOWN, DX_VO_NEEDLE, DX_VO_ROOM, DX_VO_GUILTY, DX_VO_INNOCENT, DX_VO_SLIDE, DX_VO_DET, DX_VO_NIGHT, DX_VO_COUNT };
+#define DX_VO_LINES 3
+/* which of an event's lines is next: never the one it said last time (last -1: none yet) */
+static inline int dx_vo_pick(uint32_t seed, int last) {
+    if (last < 0 || last >= DX_VO_LINES) return (int)(seed % DX_VO_LINES);
+    return (last + 1 + (int)(seed % (DX_VO_LINES - 1))) % DX_VO_LINES;
+}
+
 /* ---- PandaMart-inspired extras */
 /* police look away: bought on the market, the wanted ceiling is 0 for DX_LOOK_SECS real seconds */
 #define DX_PRICE_LOOK  2500

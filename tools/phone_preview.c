@@ -1,5 +1,5 @@
 /* The picture DEXTER puts on the phone's display, made by the same code as in the game (dexter_phone_gdi.h),
- * pasted into three stand-in phones (Turkish with a tracked file, English, the code rule off) and the tile
+ * pasted into three stand-in phones (Turkish with a tracked file, the slide box, the empty box in English) and the tile
  * icon at 128 and 64 px. In the game the picture is stretched onto the phone's glass.
  * Usage: phone_preview.exe out.bmp */
 #include "../src/dexter_ui.h"
@@ -17,6 +17,13 @@ static void sample(dx_snap *s) {   /* the menu preview's case files */
     s->cases[1].on = 1; s->cases[1].sin = DX_SIN_KILLER; s->cases[1].tier = 3; s->cases[1].dist = 38; s->cases[1].stalk = 12.4f; strcpy(s->cases[1].name, "Daria Castell");
     s->cases[2].on = 0;
     s->level = 4; s->cash = 3450; s->clock_ok = 1; s->hh = 23; s->mm = 14;
+}
+
+static void sample_slides(dx_snap *s) {
+    static const dx_slide k[4] = { { "2026-12-19", "Silas Teague", DX_SIN_KILLER, "23:14" }, { "2026-12-18", "Nico Teague", DX_SIN_TRAFFICKER, "01:40" },
+                                   { "2026-12-17", "Rosa Haddad", DX_SIN_ARSON, "22:05" }, { "2026-12-16", "Raul Dunn", DX_SIN_BLACKMAIL, "?" } };
+    for (int i = 0; i < 4; i++) s->slides[i] = k[i];
+    s->slide_n = 4; s->slide_total = 4;
 }
 
 static void paste(const uint8_t *rgba, int w, int h, int x, int y) {
@@ -39,13 +46,15 @@ int wmain(int argc, wchar_t **argv) {
     for (int i = 0; i < g_w * g_h; i++) g_px[i] = 0x3C4642;   /* stand-in for the game picture */
     if (!dxg_open(&app, DX_APP_W, DX_APP_H)) return 1;
     static uint8_t pic[DX_APP_W * DX_APP_H * 4];
-    const wchar_t *cap[3] = { L"TR - bir dosya takipte", L"EN", L"TR - Kod kural\x0131 kapal\x0131" };
+    const wchar_t *cap[3] = { L"TR - bir dosya takipte", L"TR - kan lam\x0131 kutusu", L"EN - empty box" };
     dx_snap s;
     for (int k = 0; k < 3; k++) {
         const int x = gap + k * (pw + gap), y = gap;
         sample(&s);
-        if (k == 2) s.code_rule = 0;
-        dx_lang_set(k == 1 ? DX_LANG_EN : DX_LANG_TR);
+        if (k) s.app_page = DX_APP_BOX;
+        if (k == 1) sample_slides(&s);
+        s.app_keys = 1; s.app_cur = 0; s.slide_rank = 1;
+        dx_lang_set(k == 2 ? DX_LANG_EN : DX_LANG_TR);
         dxg_rect(&canvas, (float)x, (float)y, (float)pw, (float)ph, 0.86f, 0.86f, 0.88f, 1, 30);   /* the phone */
         GdiFlush();
         dxg_render(&app, &s, pic);

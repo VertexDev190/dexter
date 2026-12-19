@@ -6,6 +6,10 @@
 #include "../src/dexter_ui.h"
 #include "../src/dexter_phone.h"
 #include "../src/dexter_phone_gdi.h"
+#include "../src/dexter_keys.h"
+
+static int key_down[256];
+static SHORT WINAPI fake_keys(int vk) { return (SHORT)(key_down[vk & 255] ? 0x8001 : 0); }
 
 typedef struct { char kind; float x, y, w, h; dx_rgba c; char text[400]; } call_t;
 static call_t calls[4000];
@@ -58,6 +62,13 @@ static void sample(dx_snap *s) {   /* the menu preview's case files */
     s->cases[1].on = 1; s->cases[1].sin = DX_SIN_KILLER; s->cases[1].tier = 3; s->cases[1].dist = 38; s->cases[1].stalk = 12.4f; strcpy(s->cases[1].name, "Daria Castell");
     s->cases[2].on = 0;
     s->level = 4; s->cash = 3450; s->clock_ok = 1; s->hh = 23; s->mm = 14;
+}
+
+static void sample_slides(dx_snap *s) {
+    static const dx_slide k[4] = { { "2026-12-19", "Silas Teague", DX_SIN_KILLER, "23:14" }, { "2026-12-18", "Nico Teague", DX_SIN_TRAFFICKER, "01:40" },
+                                   { "2026-12-17", "Rosa Haddad", DX_SIN_ARSON, "22:05" }, { "2026-12-16", "Raul Dunn", DX_SIN_BLACKMAIL, "?" } };
+    for (int i = 0; i < 4; i++) s->slides[i] = k[i];
+    s->slide_n = 4; s->slide_total = 4;
 }
 
 static int draw(const dx_snap *s, float x, float y, float w, float h, const char *what) {
@@ -134,6 +145,97 @@ int main(void) {
     CHECK(text_with("CASE FILES") != NULL);
     CHECK(text_with("TRACKING") != NULL);
     CHECK(text_with("LEVEL 4") != NULL);
+
+    /* the app's own keys: the cursor and the line that names them */
+    dx_lang_set(DX_LANG_TR);
+    sample(&s);
+    s.app_keys = 1; s.app_cur = 0;
+    CHECK(draw(&s, 1488, 481, 336, 524, "arrow keys") == 0);
+    CHECK(text_with("ENTER takip et") != NULL);
+    {
+        int cursors = 0;
+        const call_t *v2 = text_with("Victor Kessler");
+        for (int i = 0; i < ncalls; i++)
+            if (calls[i].kind == 'O' && same(calls[i].c, (dx_rgba){ dxp_white.r, dxp_white.g, dxp_white.b, 1.0f })) {
+                cursors++;
+                CHECK(v2 && v2->y >= calls[i].y && v2->y <= calls[i].y + calls[i].h);
+            }
+        CHECK(cursors == 1);
+        const uint32_t a = dx_phone_sig(&s);
+        s.app_cur = 1;
+        CHECK(dx_phone_sig(&s) != a);
+    }
+    CHECK(draw(&s, 1488, 481, 336, 524, "cursor on the tracked one") == 0);
+    CHECK(text_with("ENTER b\xC4\xB1rak") != NULL);
+    CHECK(draw(&s, 1488, 481, 220, 524, "arrow keys, narrow") == 0);
+
+    /* keeping keys from the host: this test is the host */
+    {
+        SHORT(WINAPI *volatile ask)(int) = NULL;
+        dxk_fn *slot = dxk_find(GetModuleHandleW(NULL), "user32.dll", "GetAsyncKeyState");
+        (void)GetAsyncKeyState(VK_UP);                          /* keeps the import in this exe */
+        CHECK(slot != NULL);
+        CHECK(dxk_find(GetModuleHandleW(NULL), "user32.dll", "NoSuchFunction") == NULL);
+        if (slot) {
+            const dxk_fn was = *slot;
+            CHECK(dxk_install(GetModuleHandleW(NULL)) && *slot == dxk_host_key);
+            ask = *slot;
+            dxk_real = fake_keys;
+            key_down[VK_UP] = key_down['W'] = 1;
+            CHECK(ask(VK_UP) < 0);                              /* app closed: the host sees it */
+            dxk_hold(GetTickCount64());
+            CHECK(ask(VK_UP) == 0 && ask('W') < 0);             /* app open: only the arrows and Enter are kept */
+            key_down[VK_LEFT] = 1;
+            CHECK(ask(VK_LEFT) == 0);
+            dxk_release();                                      /* the app closes while left is still down */
+            CHECK(ask(VK_LEFT) == 0 && ask(VK_LEFT) == 0);
+            key_down[VK_LEFT] = 0;
+            CHECK(ask(VK_LEFT) == 0);
+            key_down[VK_LEFT] = 1;
+            CHECK(ask(VK_LEFT) < 0);                            /* let go and pressed again: the host's */
+            CHECK(dxk_kept == 2);
+            key_down[VK_LEFT] = key_down[VK_UP] = 0;
+            (void)ask(VK_UP);
+            dxk_hold(GetTickCount64() - DXK_LAPSE_MS - 1);      /* nobody asked for a while */
+            key_down[VK_UP] = 1;
+            CHECK(ask(VK_UP) < 0);
+            dxk_real = was;
+            dxk_uninstall();
+            CHECK(*slot == was);
+        }
+    }
+
+    /* the slide box */
+    dx_lang_set(DX_LANG_TR);
+    sample(&s);
+    s.app_page = DX_APP_BOX;
+    CHECK(draw(&s, 1488, 481, 336, 524, "box, empty") == 0);
+    CHECK(text_with("Kutu bo\xC5\x9F") != NULL);
+    CHECK(text_with("Victor Kessler") == NULL);                 /* not the files */
+    CHECK(text_with("takibi b\xC4\xB1rak") != NULL);            /* one is tracked: Enter says so */
+    sample_slides(&s);
+    CHECK(draw(&s, 1488, 481, 336, 524, "box, 4 slides") == 0);
+    CHECK(text_with("KAN LAMLARI") != NULL && text_with("4 lam") != NULL);
+    CHECK(text_with("Silas Teague") != NULL && text_with("Raul Dunn") != NULL);
+    CHECK(text_with("katil \xC2\xB7 19.12.2026") != NULL);
+    for (int i = 4; i < DX_SLIDES_SHOWN; i++) s.slides[i] = s.slides[i % 4];
+    s.slide_n = DX_SLIDES_SHOWN; s.slide_total = 31;
+    CHECK(draw(&s, 0, 0, DX_APP_W, DX_APP_H, "box, 31 slides") == 0);
+    CHECK(text_with("31 lam") != NULL);
+    CHECK(draw(&s, 992, 320.4f, 224, 349.2f, "box, 720p") == 0);
+    strcpy(s.slides[0].name, "Maximiliano Bartholomew");
+    CHECK(draw(&s, 1488, 481, 220, 524, "box, narrow") == 0);
+    dx_lang_set(DX_LANG_EN);
+    CHECK(draw(&s, 1488, 481, 336, 524, "box, english") == 0);
+    CHECK(text_with("BLOOD SLIDES") != NULL && text_with("2026-12-18") != NULL);
+    {
+        const uint32_t a = dx_phone_sig(&s);
+        s.slides[0].sin++;
+        CHECK(dx_phone_sig(&s) != a);
+        s.slides[0].sin--; s.app_page = DX_APP_FILES;
+        CHECK(dx_phone_sig(&s) != a);                           /* Enter makes the picture again */
+    }
+    sample(&s);
 
     ncalls = 0;   /* too small a rect draws nothing rather than spill over */
     dx_phone_draw(&fake, &s, 0, 0, 40, 60);

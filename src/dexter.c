@@ -13,6 +13,7 @@
 #include "dexter_ui.h"
 #include "dexter_vise.h"
 #include "dexter_phone.h"
+#include "dexter_keys.h"
 #include "dexter_phone_gdi.h"
 
 /* ------------------------------------------------------------------ RVAs */
@@ -79,7 +80,7 @@ static const int k_key_default[DX_K_COUNT] = { 0x70, 0x71, 0x72, 0x73, 0x24, 0x2
 
 /* --------------------------------------------------------------- globals */
 static HMODULE g_self;
-static wchar_t g_ini[MAX_PATH], g_logpath[MAX_PATH], g_histpath[MAX_PATH];
+static wchar_t g_ini[MAX_PATH], g_logpath[MAX_PATH], g_histpath[MAX_PATH], g_slidepath[MAX_PATH];
 static FILE *g_log;
 static CRITICAL_SECTION g_log_cs, g_cfg_cs, g_snap_cs;
 static ULONGLONG g_t0;
@@ -126,6 +127,8 @@ typedef struct {
     int code_rule, detective, map_blips, game_hints;   /* [rules] */
     int phone_app;              /* [rules] DEXTER's app on the game's phone (needs VISE) */
     int gps_route;              /* [rules] the satnav's route to the tracked case */
+    int inner_voice;            /* [rules] short thoughts after the messages */
+    int m99, slide_rank, bay_bags, bay_found;   /* [economy] needles, paid slide rank, bags in shallow water, bags found */
 } dx_cfg;
 static dx_cfg g_cfg;
 
@@ -345,6 +348,16 @@ static void cfg_load(void) {
     c.game_hints = ini_i(L"rules", "game_hints", 1);
     c.phone_app = ini_i(L"rules", "phone_app", 1);
     c.gps_route = ini_i(L"rules", "gps_route", 1);
+    c.inner_voice = ini_i(L"rules", "inner_voice", 1);
+    c.m99 = ini_i(L"economy", "m99", 1);   /* the first one is free */
+    if (c.m99 < 0) c.m99 = 0;
+    if (c.m99 > DX_M99_MAX) c.m99 = DX_M99_MAX;
+    c.slide_rank = ini_i(L"economy", "slide_rank", 0);
+    if (c.slide_rank < 0 || c.slide_rank > DX_RANKS) c.slide_rank = 0;
+    c.bay_bags = ini_i(L"economy", "bay_bags", 0);
+    if (c.bay_bags < 0) c.bay_bags = 0;
+    c.bay_found = ini_i(L"economy", "bay_found", 0);
+    if (c.bay_found < 0) c.bay_found = 0;
     if (c.weapon < 0 || c.weapon > DX_WEAPON_MAX) c.weapon = 0;
     c.double_contract = ini_i(L"rules", "double_contract", 1);
     c.patrol_pct = ini_i(L"rules", "patrol_chance", 25);
@@ -431,6 +444,11 @@ static void cfg_save(void) {
     ini_put(L"rules", L"game_hints", L"%d", c.game_hints);
     ini_put(L"rules", L"phone_app", L"%d", c.phone_app);
     ini_put(L"rules", L"gps_route", L"%d", c.gps_route);
+    ini_put(L"rules", L"inner_voice", L"%d", c.inner_voice);
+    ini_put(L"economy", L"m99", L"%d", c.m99);
+    ini_put(L"economy", L"slide_rank", L"%d", c.slide_rank);
+    ini_put(L"economy", L"bay_bags", L"%d", c.bay_bags);
+    ini_put(L"economy", L"bay_found", L"%d", c.bay_found);
     WritePrivateProfileStringW(L"rules", L"phone_contact", NULL, g_ini);   /* the old phone contact switch (gone 2026-12-16) */
     ini_put(L"rules", L"detective", L"%d", c.detective);
     ini_put(L"rules", L"double_contract", L"%d", c.double_contract);
@@ -685,6 +703,17 @@ static struct {
     /* the Code, stalking, blood, detective */
     dx_case cases[DX_CASES]; int case_sel, stalk_st; float case_ped_dist; uint64_t board_at, spotted_cd;
     int code_guilty, code_innocent, code_bonus;
+    struct { int on, sin; char name[24]; dx_vec3 at; } slide;   /* the closed file's blood, still to take at `at` */
+    struct {   /* the sleeper (always S.target); times are GetTickCount64 */
+        int state, way, tries, sure, busy;   /* DX_MS_*; way: 0 relaxed body, 1 knocked-out task; busy: 1 into the car, 2 to the room */
+        uint64_t g[2], until, look_at, again_at, step_at, finish_at, front_at, car;
+    } m99;
+    struct { int on, way, phase; uint64_t g[2], at; dx_vec3 from; } mv;   /* the target on the way to the room */
+    int hint_now;                                      /* the hint is about something right here: show it in the game's box */
+    int room_ready, room_bonus; uint64_t lay_until;    /* plastic in the room; what it adds to this job's pay */
+    float rain, wash; int raining, blood_in, wash_said;   /* blood_in: the scene is indoors */
+    uint64_t bay_at;                                   /* the next shallow bag turns up */
+    wchar_t voice[96]; uint64_t voice_by, voice_at;
     int blood_spot, blood_trunk, blood_trunk_set, blood_old, cleaning, clean_left; dx_vec3 blood_pos; uint64_t blood_car;
     int det_on, det_in_car, det_done; uint64_t det_ent, det_ped, det_g[2], det_task_at, det_retry_at; float det_dist; dx_det det;
     uint64_t look_until; int look_max, look_reset_n, look_clear_n;   /* police look away (ms, GetTickCount64) */
@@ -695,7 +724,13 @@ static void look_buy(void);
 static int code_finish(int total, int late, int wit, int clean);
 static void det_release(const char *why);
 static void blood_reset(void);
+static void slide_lost(const char *why);
+static int slide_here(void);
 static int blood_here(void);
+static void m99_end(const char *why, int wake);
+static int m99_load(void);
+static int m99_hint(const wchar_t *kn);
+static void voice(int what);
 static void update_camera(void);
 static void police_react(const char *why);
 static int has_gear(int g);
@@ -714,6 +749,8 @@ static void add_probe(int kind, uint64_t ent, dx_vec3 expect, int bag) {
 static int natives(void) { return g_native_state == DX_NATIVE_HOOKED; }
 
 static void clear_target(const char *why) {
+    if (S.m99.state) m99_end(why, S.target && !S.dead);
+    S.mv.on = 0;
     if (S.target) dlog("target cleared (%s)", why);
     S.target = 0; S.target_id = 0; S.target_vt = 0;
     S.health_ok = 0; S.dead = 0; S.probed = 0;
@@ -1187,6 +1224,43 @@ static void hist_append(const char *tag, uint32_t secs, int pay) {
     hist_load();
 }
 
+/* ---------------------------------------------------------- blood slides (mods\dexter_slides.txt) */
+static dx_slide g_slides[DX_SLIDES_SHOWN];   /* newest first */
+static int g_slide_n, g_slide_total;
+
+static void slides_load(void) {
+    FILE *f = _wfopen(g_slidepath, L"r");
+    static dx_slide ring[DX_SLIDES_SHOWN];
+    char line[256];
+    int n = 0, bad = 0;
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+            dx_slide s;
+            if (!dx_slide_parse(line, &s)) { bad++; continue; }
+            ring[n % DX_SLIDES_SHOWN] = s;
+            n++;
+        }
+        fclose(f);
+    }
+    EnterCriticalSection(&g_cfg_cs);
+    g_slide_total = n;
+    g_slide_n = n < DX_SLIDES_SHOWN ? n : DX_SLIDES_SHOWN;
+    for (int i = 0; i < g_slide_n; i++) g_slides[i] = ring[(n - 1 - i) % DX_SLIDES_SHOWN];
+    LeaveCriticalSection(&g_cfg_cs);
+    dlog("slides: %d in the box%s", n, bad ? " (some lines of dexter_slides.txt could not be read)" : "");
+}
+
+static int slide_save(const dx_slide *s) {
+    char line[128];
+    if (!dx_slide_format(s, line, sizeof line)) return 0;
+    FILE *f = _wfopen(g_slidepath, L"a");
+    if (!f) return 0;
+    int ok = fprintf(f, "%s\n", line) > 0;
+    if (fclose(f)) ok = 0;
+    return ok;
+}
+
 /* short message in the HUD hint line (game thread) */
 static void toast(int seconds, const wchar_t *fmt, ...) {
     va_list ap;
@@ -1208,7 +1282,13 @@ static void toast_next(int seconds, const wchar_t *fmt, ...) {
 }
 
 static void toast_pump(void) {
-    if (!S.toast2[0] || S.toast_until > g_ticks) return;
+    if (S.toast_until > g_ticks) return;
+    if (!S.toast2[0]) {   /* nothing else to say: a thought, if one is still fresh */
+        if (!S.voice[0]) return;
+        if (GetTickCount64() < S.voice_by) toast(6, L"\"%ls\"", S.voice);
+        S.voice[0] = 0;
+        return;
+    }
     memcpy(S.toast, S.toast2, sizeof S.toast);
     S.toast_until = g_ticks + (uint64_t)S.toast2_s * 30;
     S.toast2[0] = 0;
@@ -1242,6 +1322,7 @@ static void cycle_start(void) {
     S.cyc_stars = S.wanted_cur > 0 ? S.wanted_cur : 0;
     S.cyc_score = S.wanted_score > 0 ? S.wanted_score : 0;
     S.extra_min = 0;
+    S.room_bonus = 0;
     S.code_guilty = S.code_innocent = S.code_bonus = 0;
     S.blood_spot = S.blood_trunk = S.blood_trunk_set = S.blood_old = S.cleaning = 0;
     S.det_done = 0;
@@ -1456,6 +1537,8 @@ static void cycle_cancel(void) {
     det_release("job cancelled");
     blood_reset();
     S.code_guilty = S.code_innocent = S.code_bonus = 0;
+    S.room_bonus = 0;
+    S.lay_until = 0;
     toast(5, S(STR_T_CANCELLED));
 }
 
@@ -2247,6 +2330,15 @@ static void act_main(void) {
         dx_vec3 drop = dx_v3(vpos.x + side.x * 3.0f, vpos.y + side.y * 3.0f, vpos.z + 1.0f);
         b->pos = drop;
         respawn_bag(d.bag, drop, "thrown");
+        if (dx_bag_shallow(c.boat_travel)) {
+            EnterCriticalSection(&g_cfg_cs);
+            g_cfg.bay_bags++;
+            LeaveCriticalSection(&g_cfg_cs);
+            cfg_save();
+            dlog("bay: bag %d is in shallow water (%.0f m from the shore, deep from %.0f) - %d waiting to be found", d.bag + 1,
+                 c.boat_travel, DX_DEEP_DIST, g_cfg.bay_bags);
+            toast(4, S(STR_T_BAG_NEAR));
+        }
         dlog("bag %d IN LAKE: boat_z=%.2f travel=%.1f (%d/4)", d.bag + 1, vpos.z, c.boat_travel, dx_bags_count(S.bags, DX_BAG_GOLDE));
         break;
     }
@@ -2257,11 +2349,14 @@ static void act_main(void) {
 static void make_hint(void) {
     wchar_t kn[16];
     dx_key_name(g_cfg.keys[DX_K_ACTION], kn, 16);
+    S.hint_now = 0;
     if (S.cleaning) { dx_wfmt(S.hint, 96, S(STR_T_CLEANING), (S.clean_left + 29) / 30); return; }
     {
         int bk = blood_here();
+        if (slide_here()) { dx_wfmt(S.hint, 96, S(STR_HN_SLIDE), kn, S.slide.name); return; }
         if (bk) { dx_wfmt(S.hint, 96, S(bk == 1 ? STR_HN_CLEAN : STR_HN_CLEAN_TRUNK), kn); return; }
     }
+    if (m99_hint(kn)) return;
     if (dx_bags_active(S.bags) || (S.target && S.dead)) {
         dx_ictx c = build_ictx();
         dx_decision d = dx_interact(&c, S.bags, &S.chain);
@@ -2276,7 +2371,10 @@ static void make_hint(void) {
         case DX_DO_FROM_TRUNK: dx_wfmt(S.hint, 96, S(STR_HN_FROM_TRUNK), kn, car); return;
         case DX_DO_TO_TRUNK: dx_wfmt(S.hint, 96, S(STR_HN_TO_TRUNK), kn); return;
         case DX_DO_TO_BOAT: dx_wfmt(S.hint, 96, S(STR_HN_TO_BOAT), kn); return;
-        case DX_DO_THROW: dx_wfmt(S.hint, 96, S(STR_HN_THROW), kn, lake); return;
+        case DX_DO_THROW:
+            if (dx_bag_shallow(c.boat_travel)) dx_wfmt(S.hint, 96, S(STR_HN_THROW_NEAR), kn, lake, c.boat_travel, DX_DEEP_DIST);
+            else dx_wfmt(S.hint, 96, S(STR_HN_THROW), kn, lake);
+            return;
         case DX_DO_DROP: dx_wfmt(S.hint, 96, S(STR_HN_DROP), kn); return;
         default: break;
         }
@@ -2322,15 +2420,55 @@ static void weapon_apply(uint64_t e) {
     dlog("weapon %s: target hp %d -> %d, SET ok=%d, reads %d", wn, hp, nh, ok, back);
 }
 
+static void target_set(uint64_t e, float d, const char *why) {
+    clear_target(why);
+    S.target = e;
+    rd(e + DX_ENT_ID, &S.target_id, 4);
+    rd(e, &S.target_vt, 8);
+    dx_ent_pos(rd, e, &S.corpse_pos);
+    S.target_last = S.corpse_pos;
+    S.corpse = 0;
+    dlog("target set: ped=0x%llx id=%u dist=%.1f pos=(%.1f %.1f %.1f)", (unsigned long long)e, S.target_id, d,
+         S.corpse_pos.x, S.corpse_pos.y, S.corpse_pos.z);
+    set_marker(RVA_WP_ACTIVE, RVA_WP_POS, S.corpse_pos, "waypoint(target)");
+    update_health(1);
+}
+
+/* an identified case person within range who is not the target yet: the tracked one, else the nearest; -1 none */
+static int known_near(float range, float *dist) {
+    int best = -1;
+    float bd = range;
+    if (!g_cfg.code_rule || !S.ppos_ok) return -1;
+    for (int i = 0; i < DX_CASES; i++) {
+        dx_case *c = &S.cases[i];
+        dx_vec3 pos;
+        if (!c->on || !c->known || c->ent == S.target || !dx_ent_pos(rd, c->ent, &pos)) continue;
+        const float d = dx_dist(pos, S.ppos);
+        if (d > range) continue;
+        if (i == S.case_sel) { *dist = d; return i; }
+        if (d <= bd) { bd = d; best = i; }
+    }
+    if (best >= 0) *dist = bd;
+    return best;
+}
+
 static void act_target(void) {
     if (!g_base || !S.ppos_ok) { dlog("target: no player position yet"); return; }
     if (g_cfg.night_only && S.clock_ok && !night_now()) {
         dlog("target: daytime %02d:%02d - night only (%02d:00-%02d:00)", S.hh, S.mm, g_cfg.night_start, g_cfg.night_end);
         return;
     }
+    float d = -1;
+    const int kc = known_near(g_cfg.target_radius, &d);
+    if (kc >= 0) {   /* the one you identified comes first; another press picks someone else */
+        dlog("target: identified case %d (%s) at %.1f m comes first", kc + 1, S.cases[kc].name, d);
+        target_set(S.cases[kc].ent, d, "new target");
+        weapon_apply(S.target);
+        toast(4, S(STR_T_TARGET_CASE), S.cases[kc].name);
+        return;
+    }
     dx_pool p;
     if (!open_pool(RVA_PED_POOL, &p, "ped")) return;
-    float d = -1;
     uint64_t e = 0;
     uint64_t aim[2] = { 0, 0 }, r[4];
     uint64_t ia[4] = { 0, (uint64_t)(uintptr_t)aim, 0, 1 };   /* player 0 (PandaMart's call) */
@@ -2360,17 +2498,7 @@ static void act_target(void) {
     }
     if (!e) e = dx_nearest(rd, &p, S.ppos, g_cfg.target_radius, S.player, NULL, NULL, &d);
     if (!e) { dlog("target: no ped within %.0f m (pool max=%u)", g_cfg.target_radius, p.max); return; }
-    clear_target("new target");
-    S.target = e;
-    rd(e + DX_ENT_ID, &S.target_id, 4);
-    rd(e, &S.target_vt, 8);
-    dx_ent_pos(rd, e, &S.corpse_pos);
-    S.target_last = S.corpse_pos;
-    S.corpse = 0;
-    dlog("target set: ped=0x%llx id=%u dist=%.1f pos=(%.1f %.1f %.1f)", (unsigned long long)e, S.target_id, d,
-         S.corpse_pos.x, S.corpse_pos.y, S.corpse_pos.z);
-    set_marker(RVA_WP_ACTIVE, RVA_WP_POS, S.corpse_pos, "waypoint(target)");
-    update_health(1);
+    target_set(e, d, "new target");
     weapon_apply(e);
 }
 
@@ -2378,6 +2506,7 @@ static void act_seat(void) {
     if (!natives()) { dlog("seat: natives not available (no hook)"); return; }
     if (!S.target) { dlog("seat: no target"); return; }
     if (S.dead) { dlog("seat: target is dead"); return; }
+    if (S.m99.state) { m99_load(); return; }
     if (!code_ok(FN_SEAT)) { dlog("seat: function unreadable"); return; }
     dx_pool p;
     if (!open_pool(RVA_VEH_POOL, &p, "vehicle")) return;
@@ -2396,6 +2525,8 @@ static void act_room_set(void) {
     EnterCriticalSection(&g_cfg_cs);
     g_cfg.room_set = 1;
     g_cfg.room = S.ppos;
+    S.room_ready = 0;   /* the plastic was in the old one */
+    S.lay_until = 0;
     LeaveCriticalSection(&g_cfg_cs);
     cfg_save();
     dlog("room set at (%.1f %.1f %.1f)", S.ppos.x, S.ppos.y, S.ppos.z);
@@ -2406,11 +2537,117 @@ static void act_room_gps(void) {
     set_marker(RVA_GPS_ACTIVE, RVA_GPS_POS, g_cfg.room, "gps(room)");
 }
 
+static int ped_bool(uint64_t hash, uint64_t e, int def);
+static int ped_seated(uint64_t e);
+static int move_start(void);
+static void teleport_now(void);
+static int snat(uint64_t hash, const uint64_t *a, int argc, int guid_ptr, const char *what);
+static void m99_put_down(void);
+#define NH_CLEAR_TASKS_NOW     0x834CDF67555CB075ull   /* 4: ped, bool, bool */
 static void act_teleport(void) {
     if (!natives()) { dlog("teleport: natives not available (no hook)"); return; }
     if (!S.target) { dlog("teleport: no target"); return; }
     if (!g_cfg.room_set) { dlog("teleport: no room set"); return; }
     if (!code_ok(FN_TELEPORT)) { dlog("teleport: function unreadable"); return; }
+    if (S.mv.on) return;   /* on the way already */
+    if (S.m99.state || ped_seated(S.target)) { move_start(); return; }
+    teleport_now();
+}
+
+/* ---- to the room out of a car. Log of 2026-12-19: FN_TELEPORT does nothing to someone who sits in a car, and
+ * CLEAR_PED_TASKS_IMMEDIATELY does not get an NPC out. So: out first, then the teleport, then look where they are;
+ * the next way when they did not arrive. */
+#define NH_WARP_OUT_OF_VEHICLE 0x44C88ED01F49E127ull   /* 2: ped */
+#define NH_LEAVE_ANY_VEHICLE   0xC090DDB8AFB2AB20ull   /* 4: ped, delay ms, flags (16: at once) */
+#define NH_SET_ENTITY_COORDS   0xF9F5FD94F97BC258ull   /* 9: entity, vec3, 4 bools, float; z is the ground */
+#define NH_IS_SITTING_IN_VEH   0x124601077D955A79ull   /* 2 -> BOOL */
+#define NH_IS_IN_ANY_VEH       0xE2DA35F466854298ull   /* 5: ped, 3 bools -> BOOL */
+#define MOVE_WAYS 3
+static const char *const k_move_way[MOVE_WAYS] = { "warp out + teleport", "leave-vehicle task + teleport", "SET_ENTITY_COORDS" };
+
+static int ped_seated(uint64_t e) {
+    uint64_t g[2], r[4];
+    if (ped_bool(NH_IS_SITTING_IN_VEH, e, 0)) return 1;
+    if (!ent_guid(e, g)) return 0;
+    uint64_t a[5] = { g[0], g[1], 0, 0, 0 };
+    return nat_call(NH_IS_IN_ANY_VEH, a, 5, r) && (int32_t)r[0] != 0;
+}
+
+static int move_start(void) {
+    if (S.mv.on || S.m99.busy || !S.target || !g_cfg.room_set) return 0;
+    memset(&S.mv, 0, sizeof S.mv);
+    if (!ent_guid(S.target, S.mv.g) || !dx_ent_pos(rd, S.target, &S.mv.from)) return 0;
+    S.mv.on = 1;
+    if (S.m99.state) S.m99.busy = 2;
+    dlog("move: to the room, from (%.1f %.1f %.1f), %.1f m, seated %d", S.mv.from.x, S.mv.from.y, S.mv.from.z,
+         dx_dist(S.mv.from, g_cfg.room), ped_seated(S.target));
+    return 1;
+}
+
+static void move_done(int ok) {
+    S.mv.on = 0;
+    if (S.m99.state) {
+        S.m99.busy = 0;
+        if (ok) {   /* asleep again, with the way that held outdoors first */
+            S.m99.state = DX_MS_DOWN;
+            S.m99.way = S.m99.tries = 0;
+            S.m99.look_at = GetTickCount64() + 800;
+            m99_put_down();
+        }
+    }
+    if (!ok) toast(5, S(STR_T_MOVE_FAIL));
+    else if (S.m99.state) toast(4, S(STR_T_M99_INROOM));
+}
+
+static void move_update(void) {
+    const uint64_t now = GetTickCount64();
+    dx_vec3 pos;
+    if (!S.mv.on || now < S.mv.at) return;
+    if (!S.target || !dx_ent_pos(rd, S.target, &pos)) { S.mv.on = 0; S.m99.busy = 0; return; }
+    const uint64_t g0 = S.mv.g[0], g1 = S.mv.g[1];
+    const int seated = ped_seated(S.target);
+    switch (S.mv.phase) {
+    case 0:
+        if (S.mv.way == 2) {
+            float f[4] = { g_cfg.room.x, g_cfg.room.y, g_cfg.room.z - 1.0f, 0 };
+            uint64_t a[9] = { g0, g1, 0, 0, 0, 0, 0, 0, 0 };
+            memcpy(&a[2], f, sizeof f);
+            snat(NH_SET_ENTITY_COORDS, a, 9, 0, "move: SET_ENTITY_COORDS");
+            S.tp_until = g_ticks + 180;
+            S.mv.phase = 2;
+            S.mv.at = now + 700;
+            return;
+        }
+        if (S.mv.way == 0 && seated) {
+            uint64_t a[2] = { g0, g1 };
+            snat(NH_WARP_OUT_OF_VEHICLE, a, 2, 0, "move: warp out of the car");
+        } else {
+            uint64_t a[4] = { g0, g1, 0, 0 }, b[4] = { g0, g1, 0, 16 };
+            snat(NH_CLEAR_TASKS_NOW, a, 4, 0, "move: tasks cleared");
+            if (seated) snat(NH_LEAVE_ANY_VEHICLE, b, 4, 0, "move: leave-vehicle task");
+        }
+        S.mv.phase = 1;
+        S.mv.at = now + (S.mv.way ? 1500 : 500);
+        return;
+    case 1:
+        dlog("move: way %d (%s), out of the car %d, at (%.1f %.1f %.1f)", S.mv.way, k_move_way[S.mv.way], !seated, pos.x, pos.y, pos.z);
+        teleport_now();
+        S.mv.phase = 2;
+        S.mv.at = now + 700;
+        return;
+    default: {
+        const float d = dx_dist(pos, g_cfg.room), gone = dx_dist(pos, S.mv.from);
+        const int ok = dx_arrived(d, gone, seated);
+        dlog("move: way %d (%s) -> %s: (%.1f %.1f %.1f), %.1f m from the room, moved %.1f m, seated %d", S.mv.way, k_move_way[S.mv.way],
+             ok ? "ARRIVED" : "not there", pos.x, pos.y, pos.z, d, gone, seated);
+        if (ok || ++S.mv.way >= MOVE_WAYS) { move_done(ok); return; }
+        S.mv.phase = 0;
+        return;
+    }
+    }
+}
+/* the game's own teleport, for someone on their feet or on the ground */
+static void teleport_now(void) {
     _Alignas(16) float v[4] = { g_cfg.room.x, g_cfg.room.y, g_cfg.room.z, 0.0f };
     GAMEFN(fn_teleport_t, FN_TELEPORT)(S.target, v, 0.0f, 0, 1, 0, 0);
     dlog("teleport: ped=0x%llx -> room (%.1f %.1f %.1f)", (unsigned long long)S.target, v[0], v[1], v[2]);
@@ -2418,6 +2655,7 @@ static void act_teleport(void) {
     add_probe(PROBE_TELEPORT, S.target, g_cfg.room, 0);
 }
 
+#define NH_GET_INTERIOR_AT_COORDS 0xA3B96F8F322C9361ull   /* 2: vec3 -> interior, 0 outdoors */
 static void do_shred(void) {
     if (!natives()) { dlog("shred: natives not available (no hook)"); return; }
     if (!ensure_bag_model()) return;
@@ -2447,9 +2685,26 @@ static void do_shred(void) {
     S.corpse = 1;
     if (S.blood_spot) S.blood_old++;   /* second target of a double contract: the first scene stays dirty */
     cycle_start();
+    slide_lost("another victim");
     code_judge(S.target);
-    S.blood_spot = 1;
-    S.blood_pos = c;
+    S.slide.at = c;
+    if (S.room_ready && g_cfg.room_set && dx_dist(c, g_cfg.room) <= DX_ROOM_RANGE) {
+        S.room_ready = 0;   /* used up with this one */
+        S.room_bonus += DX_ROOM_PAY;
+        dlog("ROOM: done on the plastic (%.1f m from its middle) - no blood, +%d at the end of the job", dx_dist(c, g_cfg.room), DX_ROOM_PAY);
+        toast_next(5, S(STR_T_ROOM_USED), DX_ROOM_PAY);
+    } else {
+        S.blood_spot = 1;
+        S.blood_pos = c;
+        S.wash = 0;
+        S.wash_said = 0;
+        float v[4] = { c.x, c.y, c.z + 0.5f, 0 };
+        uint64_t ia[2], ir[4];
+        memcpy(ia, v, sizeof ia);
+        const int in = nat_call(NH_GET_INTERIOR_AT_COORDS, ia, 2, ir) ? (int32_t)ir[0] : 0;
+        S.blood_in = in != 0;
+        dlog("blood: scene at (%.1f %.1f %.1f), interior %d -> rain %s it", c.x, c.y, c.z, in, S.blood_in ? "does not reach" : "can wash");
+    }
     police_react("shred");
     patrol_roll();
     clear_target("shredded");
@@ -2458,6 +2713,7 @@ static void do_shred(void) {
 /* ---------------------------------------------------------------- market
  * DEXTER money is the mod's own, kept in [economy]; the game's money is never touched. */
 static int pay_cash(int price, const char *what) {
+    price = dx_price(price, g_cfg.slide_rank);   /* a full slide box makes everything cheaper */
     EnterCriticalSection(&g_cfg_cs);
     int before = g_cfg.cash, ok = dx_spend(&g_cfg.cash, price);
     LeaveCriticalSection(&g_cfg_cs);
@@ -2541,6 +2797,15 @@ static void market(int a) {
         return;
     }
     switch (a) {
+    case DX_A_BUY_M99:
+        if (g_cfg.m99 >= DX_M99_MAX) { toast(3, S(STR_T_M99_FULL), DX_M99_MAX); return; }
+        if (!pay_cash(DX_PRICE_M99, "M99 needle")) return;
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.m99++;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        toast(4, S(STR_T_M99_BOUGHT), g_cfg.m99);
+        return;
     case DX_A_BRIBE_BUY:
         if (!pay_cash(DX_PRICE_BRIBE, "bribe")) return;
         EnterCriticalSection(&g_cfg_cs);
@@ -2893,19 +3158,22 @@ static void stalk_update(void) {
     dx_vec3 pos, f;
     if (!dx_ent_pos(rd, c->ent, &pos)) return;
     S.case_ped_dist = dx_dist(pos, S.ppos);
-    if (dx_beg_ready(c->known, c->begged, S.case_ped_dist)) beg_start(c);
-    if (c->known) return;
     int facing = ent_fwd(c->ent, &f) && dx_facing(pos, f, S.ppos, DX_STALK_DOT);
+    const int sneaking = g_cfg.m99 > 0 && !facing;   /* a needle in hand and they do not see you: no hands up */
+    if (!sneaking && !(S.m99.state && c->ent == S.target) && dx_beg_ready(c->known, c->begged, S.case_ped_dist)) beg_start(c);
+    if (c->known) return;
     int st = dx_stalk_state(S.case_ped_dist, facing);
     if (st != S.stalk_st) dlog("stalk %s: %s at %.1f m (trail %.1f s)", c->name, st == DX_ST_FAR ? "far" : st == DX_ST_CLOSE ? "too close" :
                                 st == DX_ST_TRAIL ? "trailing" : "SPOTTED", S.case_ped_dist, c->stalk);
     S.stalk_st = st;
     if (st == DX_ST_TRAIL) {
+        if (c->stalk <= 0) voice(DX_VO_TRAIL);
         c->stalk += 0.2f;
         if (c->stalk >= DX_STALK_SECS) {
             c->known = 1;
             dlog("case %d IDENTIFIED: %s is ped 0x%llx (%.1f m)", i + 1, c->name, (unsigned long long)c->ent, S.case_ped_dist);
             toast_front(6, S(STR_T_KNOWN), c->name);
+            voice(DX_VO_KNOWN);
         }
     } else if (st == DX_ST_SPOTTED && g_ticks >= S.spotted_cd) {
         c->stalk = c->stalk > DX_STALK_LOSS ? c->stalk - DX_STALK_LOSS : 0;
@@ -2927,6 +3195,10 @@ static void code_judge(uint64_t victim) {
         dlog("CODE: guilty - case %d %s (%s, tier %d) closed, bonus %d (stalked %d)", i + 1, c->name, dx_sin_name[c->sin], c->tier, pay,
              c->known);
         toast_front(7, S(STR_T_GUILTY), c->name, pay);
+        voice(DX_VO_GUILTY);
+        S.slide.on = 1;   /* only the guilty go in the box */
+        S.slide.sin = c->sin;
+        snprintf(S.slide.name, sizeof S.slide.name, "%s", c->name);
         case_free(c);
         c->on = 0;
         if (S.case_sel == i) S.case_sel = -1;
@@ -2939,6 +3211,7 @@ static void code_judge(uint64_t victim) {
     S.code_innocent++;
     dlog("CODE BROKEN: victim 0x%llx was not on the board (innocents this job %d)", (unsigned long long)victim, S.code_innocent);
     toast_front(7, S(STR_T_INNOCENT), DX_INNOCENT_PEN, DX_SUS_INNOCENT);
+    voice(DX_VO_INNOCENT);
 }
 
 /* ------------------------------------------------------------------ blood */
@@ -2964,7 +3237,56 @@ static int blood_here(void) {
     return 0;
 }
 
+/* the slide can be taken now: at the spot, hands free. It comes before the bags that lie there: they had to be
+ * gone first once, and by the time the last one was, the hands were full and nobody came back (log of 2026-12-19) */
+static int slide_here(void) {
+    if (!S.slide.on || !S.ppos_ok || dx_dist(S.ppos, S.slide.at) >= DX_CLEAN_RANGE) return 0;
+    return dx_bag_first(S.bags, DX_BAG_ELDE) < 0;
+}
+
+static void slide_lost(const char *why) {
+    if (S.slide.on) dlog("slide: %s was not taken (%s)", S.slide.name, why);
+    S.slide.on = 0;
+}
+
+/* action key at the scene: the first press takes the slide, the next one cleans */
+static void slide_take(void) {
+    dx_slide s;
+    SYSTEMTIME t;
+    memset(&s, 0, sizeof s);
+    GetLocalTime(&t);
+    snprintf(s.date, sizeof s.date, "%04u-%02u-%02u", t.wYear % 10000u, t.wMonth % 100u, t.wDay % 100u);
+    memcpy(s.name, S.slide.name, sizeof s.name);
+    s.sin = S.slide.sin;
+    if (S.clock_ok) snprintf(s.clock, sizeof s.clock, "%02u:%02u", (unsigned)S.hh % 100u, (unsigned)S.mm % 100u);
+    else snprintf(s.clock, sizeof s.clock, "?");
+    S.slide.on = 0;
+    if (!slide_save(&s)) {
+        dlog("slide: %s could not be written to dexter_slides.txt", s.name);
+        toast(5, S(STR_T_SLIDE_FAIL));
+        return;
+    }
+    slides_load();
+    dlog("slide: %s (%s) taken", s.name, dx_sin_name[s.sin]);
+    toast(6, S(STR_T_SLIDE), s.name, g_slide_total);
+    const int rank = dx_slide_rank(g_slide_total);
+    int cash = 0;
+    if (rank > g_cfg.slide_rank) {   /* each rank pays once */
+        EnterCriticalSection(&g_cfg_cs);
+        while (g_cfg.slide_rank < rank) cash += dx_rank_cash[g_cfg.slide_rank++];
+        g_cfg.cash += cash;
+        g_cfg.earned += cash;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("slide rank %d with %d slides: +$%d, market -%d%%", rank, g_slide_total, cash, dx_rank_off[rank]);
+        if (dx_rank_off[rank]) toast_next(7, S(STR_T_RANK_OFF), dx_rank_text(rank), cash, dx_rank_off[rank]);
+        else toast_next(7, S(STR_T_RANK), dx_rank_text(rank), cash);
+    }
+    voice(DX_VO_SLIDE);
+}
+
 static void blood_reset(void) {
+    slide_lost("the job is over");
     S.blood_spot = S.blood_trunk = S.blood_trunk_set = 0;
     S.blood_car = 0;
     S.cleaning = 0;
@@ -2972,6 +3294,7 @@ static void blood_reset(void) {
 
 static int clean_try(void) {
     if (S.cleaning) return 1;   /* already busy: the key does nothing else */
+    if (slide_here()) { slide_take(); return 1; }
     int k = blood_here();
     if (!k) return 0;
     S.cleaning = k;
@@ -2993,6 +3316,374 @@ static void clean_update(void) {
     if (S.cleaning == 1) S.blood_spot = 0; else S.blood_trunk = 0;
     S.cleaning = 0;
     toast(3, S(STR_T_CLEANED));
+}
+
+/* ------------------------------------------------------------ the inner voice */
+static void voice(int what) {
+    static int last[DX_VO_COUNT];   /* line + 1 */
+    const uint64_t now = GetTickCount64();
+    if (!g_cfg.inner_voice || what < 0 || what >= DX_VO_COUNT) return;
+    if (S.voice_at && now - S.voice_at < 20000) return;   /* now and then, not all the time */
+    const int l = dx_vo_pick(rnd(), last[what] - 1);
+    last[what] = l + 1;
+    S.voice_at = now;
+    S.voice_by = now + 30000;   /* it waits for the messages before it, but not for ever */
+    dx_wfmt(S.voice, 96, L"%ls", S(STR_VO_FIRST + what * DX_VO_LINES + l));
+    dlog("inner voice: event %d line %d", what, l + 1);
+}
+
+/* ---------------------------------------------------------------- M99
+ * Two ways to put someone to sleep, the first one that holds is used: a relaxed body (the request VISE's
+ * notes report working in this build) or the game's knocked-out task. Their own thoughts are off meanwhile. */
+#define NH_REQUEST_RAGDOLL     0x54B629567F80CD9Aull   /* 3: ped, request* {u32 kind, i32 min ms, i32 max ms, ..} -> BOOL */
+#define NH_TASK_KNOCKED_OUT    0xF5B6A5D706FBD80Full   /* 4: ped, ms, bool */
+#define NH_IS_PED_RAGDOLL      0xA7E3A4AAB81B1688ull   /* 2 -> BOOL */
+#define NH_WAS_KNOCKED_OUT     0x153112DE9E89808Cull   /* 2 -> BOOL */
+#define M99_RELAX 0x4349E22Bu
+#define M99_HOLD_MS 60000
+
+static int m99_left(void) {
+    const uint64_t now = GetTickCount64();
+    return S.m99.state && S.m99.until > now ? dx_secs_left(now, S.m99.until) : 0;
+}
+
+static void m99_put_down(void) {
+    static uint64_t req[16] __attribute__((aligned(16)));   /* read later, on the script thread */
+    req[0] = (uint64_t)M99_RELAX | ((uint64_t)M99_HOLD_MS << 32);
+    req[1] = M99_HOLD_MS;
+    if (S.m99.way == 0) {
+        uint64_t a[3] = { S.m99.g[0], S.m99.g[1], (uint64_t)(uintptr_t)req };
+        snat(NH_REQUEST_RAGDOLL, a, 3, 0, "M99: relaxed body");
+    } else {
+        uint64_t a[4] = { S.m99.g[0], S.m99.g[1], (uint64_t)m99_left() * 1000, 0 };
+        snat(NH_TASK_KNOCKED_OUT, a, 4, 0, "M99: knocked-out task");
+    }
+    S.m99.again_at = GetTickCount64() + 1200;
+}
+
+static void m99_end(const char *why, int wake) {
+    dlog("M99: over (%s), was %s", why, S.m99.state == DX_MS_CAR ? "in the car" : "down");
+    if (wake) {
+        uint64_t c[4] = { S.m99.g[0], S.m99.g[1], 0, 0 }, b[3] = { S.m99.g[0], S.m99.g[1], 0 };
+        snat(NH_CLEAR_PED_TASKS, c, 4, 0, NULL);
+        snat(NH_SET_BLOCKING_EVENTS, b, 3, 0, "M99: awake again");
+    }
+    memset(&S.m99, 0, sizeof S.m99);
+}
+
+static void m99_inject(uint64_t e, float d) {
+    const int ci = case_owned(e);
+    uint64_t g[2];
+    if (!ent_guid(e, g)) { dlog("M99: no guid for ped 0x%llx", (unsigned long long)e); return; }
+    if (e != S.target) target_set(e, d, "M99 target");
+    EnterCriticalSection(&g_cfg_cs);
+    g_cfg.m99--;
+    LeaveCriticalSection(&g_cfg_cs);
+    cfg_save();
+    const uint64_t now = GetTickCount64();
+    memset(&S.m99, 0, sizeof S.m99);
+    S.m99.g[0] = g[0]; S.m99.g[1] = g[1];
+    S.m99.state = DX_MS_DOWN;
+    S.m99.until = now + DX_M99_SECS * 1000ull;
+    S.m99.look_at = now + 500;
+    uint64_t m[4] = { g[0], g[1], 1, 1 }, b[3] = { g[0], g[1], 1 };
+    snat(NH_SET_ENTITY_AS_MISSION_ENTITY, m, 4, 0, NULL);
+    snat(NH_SET_BLOCKING_EVENTS, b, 3, 0, NULL);
+    m99_put_down();
+    dlog("M99: needle into ped 0x%llx (%s) at %.1f m from behind, %d left, witnesses %d", (unsigned long long)e,
+         ci >= 0 ? S.cases[ci].name : "not on the board", d, g_cfg.m99, S.witnesses);
+}
+
+static uint64_t m99_car(float *d) {
+    dx_pool p;
+    if (!S.target || !open_pool(RVA_VEH_POOL, &p, "vehicle")) return 0;
+    dx_vec3 pos;
+    if (!dx_ent_pos(rd, S.target, &pos)) return 0;
+    return dx_nearest(rd, &p, pos, g_cfg.near_vehicle_radius, 0, filter_not_boat, NULL, d);
+}
+
+/* into the back of the car next to the body: their tasks go first, the seat comes a moment later */
+static int m99_load(void) {
+    float d = 0;
+    if (S.m99.state != DX_MS_DOWN || S.m99.busy) return 0;
+    const uint64_t v = m99_car(&d);
+    if (!v || !code_ok(FN_SEAT)) { dlog("M99: no car within %.0f m of the body", g_cfg.near_vehicle_radius); return 0; }
+    uint64_t c[4] = { S.m99.g[0], S.m99.g[1], 0, 0 };
+    snat(NH_CLEAR_TASKS_NOW, c, 4, 0, "M99: tasks cleared for the car");
+    S.m99.car = v;
+    S.m99.busy = 1;
+    S.m99.step_at = GetTickCount64() + 300;
+    dlog("M99: into car 0x%llx, %.1f m from the body", (unsigned long long)v, d);
+    return 1;
+}
+
+static void m99_finish(void) {
+    uint64_t a[7] = { S.m99.g[0], S.m99.g[1], 0, 0, 0, 0, 0 };   /* health 0, nobody blamed */
+    if (S.m99.finish_at) return;
+    snat(NH_SET_ENTITY_HEALTH, a, 7, 0, "M99: finished in the room");
+    S.m99.finish_at = GetTickCount64() + 1500;
+}
+
+static void m99_update(void) {
+    const uint64_t now = GetTickCount64();
+    dx_vec3 pos, vp;
+    if (!S.m99.state) return;
+    if (!S.target) { m99_end("no target", 0); return; }
+    if (S.dead) { m99_end("dead", 0); return; }
+    if (!dx_ent_pos(rd, S.target, &pos)) return;
+    const int ci = case_owned(S.target);
+    if (ci >= 0) S.cases[ci].last = pos;   /* carried far: still the same person */
+    if (S.m99.busy == 1 && now >= S.m99.step_at) {   /* busy 2 is move_update's */
+        if (dx_ent_pos(rd, S.m99.car, &vp)) {
+            GAMEFN(fn_seat_t, FN_SEAT)(S.target, S.m99.car, 0, g_cfg.rear_seat);
+            S.m99.state = DX_MS_CAR;
+            S.m99.look_at = now + 1500;
+            add_probe(PROBE_SEAT, S.target, vp, 0);
+            toast(4, S(STR_T_M99_INCAR));
+        }
+        S.m99.busy = 0;
+        return;
+    }
+    if (S.m99.finish_at && now >= S.m99.finish_at) {
+        dlog("M99: setting the health to 0 did not end it (health %.1f)", S.target_health);
+        S.m99.finish_at = now + 3600000;   /* once is enough */
+        toast(5, S(STR_T_M99_SELF));
+    }
+    if (now >= S.m99.until) {
+        m99_end("the time is up", 1);
+        sus_add(DX_SUS_WOKE, "the sleeper woke up");
+        toast(5, S(STR_T_M99_WOKE), DX_SUS_WOKE);
+        return;
+    }
+    if (S.m99.busy || now < S.m99.look_at) return;
+    S.m99.look_at = now + 500;
+    if (S.m99.state == DX_MS_CAR) {
+        if (dx_ent_pos(rd, S.m99.car, &vp) && dx_dist(pos, vp) < 4.0f) return;
+        dlog("M99: not in the car (%.1f m away) - down where they are", dx_dist(pos, vp));
+        S.m99.state = DX_MS_DOWN;
+        m99_put_down();
+        return;
+    }
+    const int rag = ped_bool(NH_IS_PED_RAGDOLL, S.target, 0), ko = ped_bool(NH_WAS_KNOCKED_OUT, S.target, 0);
+    if (rag || (ko && S.m99.way == 1)) {
+        S.m99.tries = 0;
+        if (!S.m99.sure) {
+            S.m99.sure = 1;
+            dlog("M99: down with way %d (%s), ragdoll %d knocked-out %d", S.m99.way, S.m99.way ? "knocked-out task" : "relaxed body", rag, ko);
+            wchar_t nm[32];
+            dx_wfmt(nm, 32, ci >= 0 ? L"%hs" : L"%ls", ci >= 0 ? (const void *)S.cases[ci].name : (const void *)S(STR_H_TARGET));
+            toast_front(5, S(STR_T_M99_DOWN), nm, DX_M99_SECS / 60);
+            voice(DX_VO_NEEDLE);
+        }
+        return;
+    }
+    if (now < S.m99.again_at) return;
+    if (++S.m99.tries >= 3) {
+        S.m99.tries = 0;
+        dlog("M99: way %d does not hold (ragdoll %d knocked-out %d)", S.m99.way, rag, ko);
+        if (S.m99.way == 1) {   /* neither does */
+            const int sure = S.m99.sure;
+            m99_end("no way holds", 1);
+            if (sure) {   /* they did sleep for a while: awake and angry, the needle is used */
+                sus_add(DX_SUS_WOKE, "the sleeper got up");
+                toast(5, S(STR_T_M99_WOKE), DX_SUS_WOKE);
+                return;
+            }
+            EnterCriticalSection(&g_cfg_cs);
+            if (g_cfg.m99 < DX_M99_MAX) g_cfg.m99++;
+            LeaveCriticalSection(&g_cfg_cs);
+            cfg_save();
+            toast(5, S(STR_T_M99_FAIL));
+            return;
+        }
+        S.m99.way = 1;
+    }
+    m99_put_down();
+}
+
+/* what the action key does with the needle now; who: the person it is about */
+static int m99_now(uint64_t *who, float *dist) {
+    dx_m_in c;
+    dx_vec3 pos, f;
+    memset(&c, 0, sizeof c);
+    c.dist = -1;
+    *who = 0;
+    if (!natives() || !g_nat_ready || !S.ppos_ok || dx_bags_active(S.bags) || S.m99.busy || S.m99.finish_at || (S.target && S.dead)) return DX_M_NONE;
+    c.state = S.m99.state;
+    c.needles = g_cfg.m99;
+    c.room_set = g_cfg.room_set;
+    c.you_room = g_cfg.room_set ? dx_dist(S.ppos, g_cfg.room) : 1e9f;
+    c.body_room = 1e9f;
+    uint64_t e = S.target;
+    if (c.state == DX_MS_AWAKE) {
+        float d = 0;
+        if (S.cur_veh || g_cfg.m99 <= 0) return DX_M_NONE;
+        if (!e || !dx_ent_pos(rd, e, &pos) || dx_dist(pos, S.ppos) > DX_M99_RANGE) {   /* the target first, else a known one */
+            const int k = known_near(DX_M99_RANGE, &d);
+            e = k >= 0 ? S.cases[k].ent : 0;
+        }
+    }
+    if (!e || !dx_ent_pos(rd, e, &pos)) return DX_M_NONE;
+    c.dist = dx_dist(pos, S.ppos);
+    if (c.state == DX_MS_AWAKE) c.behind = ent_fwd(e, &f) && !dx_facing(pos, f, S.ppos, DX_M99_DOT);
+    if (c.state == DX_MS_DOWN) {
+        float vd;
+        if (S.cur_veh) return DX_M_NONE;
+        if (g_cfg.room_set) c.body_room = dx_dist(pos, g_cfg.room);
+        c.car_near = m99_car(&vd) != 0;
+    }
+    *who = e;
+    *dist = c.dist;
+    return dx_m99_what(&c);
+}
+
+/* the plastic: at the room's point, before the body is dead, one job at a time */
+static int room_can(void) {
+    return g_cfg.room_set && S.ppos_ok && !S.room_ready && !S.lay_until && !S.cur_veh && !dx_bags_active(S.bags) && !(S.target && S.dead) &&
+           dx_dist(S.ppos, g_cfg.room) <= DX_ROOM_LAY;
+}
+
+static void room_update(void) {
+    if (!S.lay_until) return;
+    if (!S.ppos_ok || S.cur_veh || dx_dist(S.ppos, g_cfg.room) > DX_ROOM_LAY + 1.0f) {
+        S.lay_until = 0;
+        dlog("ROOM: laying the plastic interrupted");
+        toast(3, S(STR_T_LAY_ABORT));
+        return;
+    }
+    if (GetTickCount64() < S.lay_until) return;
+    S.lay_until = 0;
+    S.room_ready = 1;
+    dlog("ROOM: plastic is down at (%.1f %.1f %.1f)", g_cfg.room.x, g_cfg.room.y, g_cfg.room.z);
+    toast(5, S(STR_T_LAID), DX_ROOM_PAY);
+    voice(DX_VO_ROOM);
+}
+
+/* action key: needle, car, room, plastic; 1 = the key is used up */
+static int m99_try(void) {
+    uint64_t e;
+    float d = 0;
+    if (S.lay_until) return 1;   /* busy */
+    const int w = m99_now(&e, &d);
+    if ((w == DX_M_NONE || w == DX_M_FINISH) && room_can()) {
+        S.lay_until = GetTickCount64() + DX_ROOM_SECS * 1000;
+        dlog("ROOM: laying the plastic (%d s)", DX_ROOM_SECS);
+        return 1;
+    }
+    switch (w) {
+    case DX_M_INJECT: case DX_M_FRONT:
+        if (g_cfg.night_only && S.clock_ok && !night_now()) { toast(4, S(STR_T_M99_DAY)); return 1; }
+        if (w == DX_M_INJECT) { m99_inject(e, d); return 1; }
+        if (GetTickCount64() < S.m99.front_at) return 1;
+        S.m99.front_at = GetTickCount64() + 5000;
+        dlog("M99: they face you at %.1f m - needle kept", d);
+        sus_add(DX_SUS_SPOTTED, "the needle was seen");
+        toast(4, S(STR_T_M99_FRONT), DX_SUS_SPOTTED);
+        return 1;
+    case DX_M_LOAD: m99_load(); return 1;
+    case DX_M_UNLOAD: act_teleport(); return 1;
+    case DX_M_FINISH: m99_finish(); return 1;
+    default: return S.m99.state != DX_MS_AWAKE;   /* asleep and nothing to do here: the key does nothing else */
+    }
+}
+
+/* the hint line for all of that; 1 = written */
+static int m99_hint(const wchar_t *kn) {
+    uint64_t e;
+    float d = 0;
+    wchar_t kr[16];
+    if (S.lay_until) {
+        dx_wfmt(S.hint, 96, S(STR_T_LAYING), dx_secs_left(GetTickCount64(), S.lay_until));
+        S.hint_now = 1;
+        return 1;
+    }
+    const int w = m99_now(&e, &d), l = m99_left();
+    S.hint_now = 1;
+    if ((w == DX_M_NONE || w == DX_M_FINISH) && room_can()) { dx_wfmt(S.hint, 96, S(STR_HN_LAY), kn); return 1; }
+    switch (w) {
+    case DX_M_INJECT: dx_wfmt(S.hint, 96, S(STR_HN_M99), kn, g_cfg.m99); return 1;
+    case DX_M_FRONT: dx_wfmt(S.hint, 96, L"%ls", S(STR_HN_M99_FRONT)); return 1;
+    case DX_M_LOAD: dx_wfmt(S.hint, 96, S(STR_HN_M99_LOAD), kn, l / 60, l % 60); return 1;
+    case DX_M_UNLOAD: dx_wfmt(S.hint, 96, S(STR_HN_M99_UNLOAD), kn); return 1;
+    case DX_M_FINISH: dx_wfmt(S.hint, 96, S(STR_HN_M99_FINISH), kn); return 1;
+    default: break;
+    }
+    if (S.m99.state) {
+        dx_key_name(g_cfg.keys[DX_K_ROOM], kr, 16);
+        if (!g_cfg.room_set) dx_wfmt(S.hint, 96, S(STR_HN_M99_NOROOM), l / 60, l % 60, kr);
+        else if (S.m99.state == DX_MS_CAR) dx_wfmt(S.hint, 96, S(STR_HN_M99_CAR), S.ppos_ok ? dx_dist(S.ppos, g_cfg.room) : 0.0f, l / 60, l % 60);
+        else {
+            dx_vec3 pos;
+            const int in = dx_ent_pos(rd, S.target, &pos) && dx_dist(pos, g_cfg.room) <= DX_ROOM_RANGE;
+            if (in) dx_wfmt(S.hint, 96, L"%ls", S(S.m99.finish_at ? STR_T_M99_SELF : STR_T_M99_INROOM));
+            else dx_wfmt(S.hint, 96, S(STR_HN_M99_DOWN), l / 60, l % 60);
+        }
+        return 1;
+    }
+    S.hint_now = 0;
+    return 0;
+}
+
+/* ------------------------------------------------------------ rain, the bay, nightfall: twice a second */
+#define NH_GET_RAIN_LEVEL 0x3ECFDDB46CE4A0B3ull   /* 0 -> float */
+static void world_update(void) {
+    static uint64_t last;
+    static int was_night = -1;
+    const uint64_t now = GetTickCount64();
+    uint64_t r[4] = { 0, 0, 0, 0 };
+    if (now - last < 500) return;
+    float dt = last ? (float)(now - last) / 1000.0f : 0.5f, rain = 0;
+    last = now;
+    if (dt > 1.0f) dt = 1.0f;   /* paused, loading */
+    if (!g_nat_ready || !S.ppos_ok) return;
+
+    if (nat_call(NH_GET_RAIN_LEVEL, NULL, 0, r)) memcpy(&rain, &r[0], 4);
+    if (!(rain >= 0 && rain <= 10.0f)) rain = 0;
+    S.rain = rain;
+    const int raining = rain >= DX_RAIN_MIN;
+    if (raining != S.raining) {
+        dlog("rain: %s (level %.2f)", raining ? "started" : "stopped", rain);
+        S.raining = raining;
+    }
+    if (raining && S.blood_spot && !S.blood_in) {
+        if (!S.wash_said) {
+            S.wash_said = 1;
+            dlog("rain: washing the scene%s", S.slide.on ? ", a slide is still there" : "");
+            toast_next(5, L"%ls", S(S.slide.on ? STR_T_RAIN_SLIDE : STR_T_RAIN));
+        }
+        S.wash = dx_wash(S.wash, rain, dt);
+        if (S.wash >= 1.0f) {
+            const int had = S.slide.on;
+            dlog("rain: the scene is clean");
+            S.blood_spot = 0;
+            if (S.cleaning == 1) S.cleaning = 0;
+            slide_lost("washed away by the rain");
+            toast(5, L"%ls", S(had ? STR_T_RAIN_LOST : STR_T_RAIN_DONE));
+        }
+    }
+
+    if (g_cfg.bay_bags <= 0) S.bay_at = 0;
+    else if (!S.bay_at) {
+        const int sec = DX_BAY_MIN_S + (int)(rnd() % (DX_BAY_MAX_S - DX_BAY_MIN_S + 1));
+        S.bay_at = now + (uint64_t)sec * 1000;
+        dlog("bay: %d bags in shallow water, the next one is found in %d s", g_cfg.bay_bags, sec);
+    } else if (now >= S.bay_at) {
+        S.bay_at = 0;
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.bay_bags--;
+        const int found = ++g_cfg.bay_found;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("bay: a bag was FOUND (%d so far)", found);
+        sus_add(dx_bay_sus(found), "a bag was found in the bay");
+        toast(7, S(found == DX_BAY_NAME ? STR_T_BAY_NAME : STR_T_BAG_FOUND), dx_bay_sus(found));
+    }
+
+    if (S.clock_ok) {
+        const int n = night_now();
+        if (n && was_night == 0) voice(DX_VO_NIGHT);
+        was_night = n;
+    }
 }
 
 /* -------------------------------------------------------------- detective */
@@ -3084,10 +3775,11 @@ static void det_start(void) {
     det_task();
     dlog("DETECTIVE on the job (suspicion %d, %s)", g_cfg.suspicion, S.det_in_car ? "in a car" : "on foot");
     toast_front(7, S(STR_T_DET_START));
+    voice(DX_VO_DET);
 }
 
 static int evidence_on_you(void) {
-    if (S.target && S.dead) return 1;
+    if (S.m99.state || (S.target && S.dead)) return 1;
     if (S.blood_spot || S.blood_trunk) return 1;
     for (int i = 0; i < DX_BAGS; i++)
         if (S.bags[i].state != DX_BAG_NONE && S.bags[i].state != DX_BAG_GOLDE) return 1;
@@ -3157,6 +3849,11 @@ static int code_finish(int total, int late, int wit, int clean) {
     int bonus = late ? 0 : S.code_bonus;
     int t = g_cfg.code_rule ? dx_code_pay(total, S.code_innocent, bonus) : total;
     t -= blood * DX_BLOOD_PEN;
+    if (S.room_bonus) {
+        if (!late) t += S.room_bonus;
+        dlog("ROOM: plastic bonus %d%s", S.room_bonus, late ? " not paid (late)" : "");
+        S.room_bonus = 0;
+    }
     int sus0 = g_cfg.suspicion;
     EnterCriticalSection(&g_cfg_cs);
     g_cfg.suspicion = dx_sus_job(g_cfg.suspicion, wit, late, S.code_innocent, blood, clean && !S.code_innocent && !blood);
@@ -3191,7 +3888,7 @@ static void look_buy(void) {
     int mx = nat_call(NH_GET_MAX_WANTED_LEVEL, NULL, 0, r) ? (int32_t)r[0] : -1;
     if (!nat_call(NH_SET_MAX_WANTED_LEVEL, &m, 1, r)) {
         EnterCriticalSection(&g_cfg_cs);
-        g_cfg.cash += DX_PRICE_LOOK;
+        g_cfg.cash += dx_price(DX_PRICE_LOOK, g_cfg.slide_rank);
         LeaveCriticalSection(&g_cfg_cs);
         cfg_save();
         dlog("LOOK AWAY: SET_MAX_WANTED_LEVEL not callable - refunded");
@@ -3236,14 +3933,14 @@ static void look_update(void) {
 
 
 static void run_action(int a) {
-    if (a >= DX_A_BUY_GEAR && a <= DX_A_BUY_WEAPON) { market(a); return; }
+    if ((a >= DX_A_BUY_GEAR && a <= DX_A_BUY_WEAPON) || a == DX_A_BUY_M99) { market(a); return; }
     switch (a) {
     case DX_A_TARGET: act_target(); break;
     case DX_A_SEAT: act_seat(); break;
     case DX_A_TELEPORT: act_teleport(); break;
     case DX_A_ROOM_SET: act_room_set(); break;
     case DX_A_ROOM_GPS: act_room_gps(); break;
-    case DX_A_ACTION: if (!clean_try()) act_main(); break;
+    case DX_A_ACTION: if (!clean_try() && !m99_try()) act_main(); break;
     case DX_A_CASE_0: case DX_A_CASE_0 + 1: case DX_A_CASE_0 + 2: case_select(a - DX_A_CASE_0); break;
     case DX_A_BUY_LOOK: look_buy(); break;
     case DX_A_CLONE_BAG: clone_bag_model(); break;
@@ -3652,7 +4349,7 @@ static int game_hint(const wchar_t *w, int ms) {
     if (secs < 2.0f) secs = 2.0f;
     if (secs > 10.0f) secs = 10.0f;
     g_ui_show((void *)(uintptr_t)queue, secs, u);
-    if (g_ui_shown++ < 12) dlog("game hint shown (%.1f s): %s", secs, u);
+    if (g_ui_shown++ < 80) dlog("game hint shown (%.1f s): %s", secs, u);
     return 1;
 }
 
@@ -3677,7 +4374,7 @@ static void game_hint_pump(void) {
         step_at = g_ticks + 3 * 30;   /* the step comes back after the toast */
         return;
     }
-    int job = dx_bags_active(S.bags) || (S.target && S.dead) || S.cleaning || S.cyc_on;
+    int job = dx_bags_active(S.bags) || (S.target && S.dead) || S.cleaning || S.cyc_on || S.hint_now;
     if (!job || !S.hint[0] || !wcscmp(S.hint, L"-")) { step[0] = 0; return; }
     wchar_t k[96];
     hint_key(S.hint, k, 96);
@@ -3915,8 +4612,7 @@ static struct { int logged, bad; uint64_t next; } g_scr;
 /* ---------------------------------------------------------------- phone app (needs VISE)
  * A DEXTER tile on the game phone's home screen. Picking it shows the menu's case files tab ON THE PHONE'S
  * OWN DISPLAY, red on black, like the phone's own apps; moving off the tile or closing the phone gives the
- * display back. The app only shows: the phone keeps its keys (its home screen reads them too), so tracking
- * stays in the menu.
+ * display back. While the app is open the arrow keys and Enter are the app's (dexter_keys.h).
  * - VISE's game UI table (dexter_vise.h) gives the tile, the pick and the phone's state.
  * - The display: the phone in the player's hand is an entity with a screen of its own (a render target).
  *   DEXTER allocates one, puts it on the phone in place of the phone's own (given back on close) and draws
@@ -3933,23 +4629,46 @@ static uint64_t g_app_next;                /* GetTickCount64: the next phone loo
 static volatile LONG g_app_open;
 static volatile LONG g_app_pick;           /* the DEXTER tile picked again while the app is open (Enter, or A on a pad) */
 
-/* main tick: Enter in the app tracks the next open case file; after the last one, tracking stops.
- * The phone's home screen keeps the arrow keys (they move off the tile), so the app has this one key. */
-static void app_track_next(const char *how) {
-    if (!g_cfg.code_rule) { dlog("phone app: %s - the code rule is off, there are no case files to track", how); return; }
-    const int from = S.case_sel;
-    int next = -1;
-    for (int i = from + 1; i < DX_CASES; i++)
-        if (S.cases[i].on) { next = i; break; }
-    if (next >= 0) {
-        dlog("phone app: %s - tracking case %d", how, next + 1);
-        case_select(next);
-    } else if (from >= 0) {
-        dlog("phone app: %s - past the last case, tracking stopped", how);
-        case_select(from);
+static volatile LONG g_app_page;           /* DX_APP_FILES, DX_APP_BOX */
+
+/* main tick: Enter in the app tracks the next open case file; after the last one it shows the slide box,
+ * and from there goes back to the files with nothing tracked (dx_app_next).
+ * For a pad, and when the arrow keys could not be taken: the phone's home screen has the arrows then. */
+static void app_next(const char *how) {
+    int on[DX_CASES], sel, page;
+    for (int i = 0; i < DX_CASES; i++) on[i] = g_cfg.code_rule && S.cases[i].on;
+    dx_app_next(on, S.case_sel, (int)g_app_page, &sel, &page);
+    InterlockedExchange(&g_app_page, page);
+    if (page == DX_APP_BOX) { dlog("phone app: %s - slide box (%d slides)", how, g_slide_total); return; }
+    if (sel >= 0) {
+        dlog("phone app: %s - tracking case %d", how, sel + 1);
+        case_select(sel);
     } else {
-        dlog("phone app: %s - no open case file to track", how);
+        dlog("phone app: %s - back to the files%s", how, g_cfg.code_rule && S.case_sel >= 0 ? ", tracking stopped" : "");
+        if (g_cfg.code_rule && S.case_sel >= 0) case_select(S.case_sel);
     }
+}
+
+static volatile LONG g_app_cur = -1;       /* the case file the cursor is on */
+static volatile LONG g_app_leave;          /* left out of the files: the script thread closes the app */
+
+static void app_files_on(int on[DX_CASES]) {
+    for (int i = 0; i < DX_CASES; i++) on[i] = g_cfg.code_rule && S.cases[i].on;
+}
+
+/* main tick: a key in the app while the arrow keys are ours */
+static void app_key(int key) {
+    static const char *const name[] = { "up", "down", "left", "right", "Enter" };
+    int on[DX_CASES], cur = (int)g_app_cur, page = (int)g_app_page;
+    app_files_on(on);
+    const int did = dx_app_key(on, S.case_sel, key, &cur, &page);
+    InterlockedExchange(&g_app_cur, cur);
+    InterlockedExchange(&g_app_page, page);
+    if (did == DX_AD_NONE) return;
+    dlog("phone app: %s - %s, cursor on case %d", name[key], did == DX_AD_LEAVE ? "back to the phone" : did == DX_AD_TOGGLE ? "pick"
+         : page == DX_APP_BOX ? "slide box" : "files", cur + 1);
+    if (did == DX_AD_TOGGLE) case_select(cur);
+    else if (did == DX_AD_LEAVE) InterlockedExchange(&g_app_leave, 1);
 }
 
 #define NH_PHONE_MODEL_FOR_PED 0xC9C4698B309482AEull   /* MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED: ped -> model */
@@ -3964,7 +4683,7 @@ static void app_track_next(const char *how) {
 #define NH_FRAME_COUNT         0x030EFF3E882056A7ull   /* MISC::GET_FRAME_COUNT -> the game's frame number */
 #define NH_DRAW_SPRITE_KEY     0x9F47B86CD5A28148ull   /* GRAPHICS::_DRAW_SCRIPT_SPRITE_WITH_UV: dict key, texture hash,
                                                           x y w h (centre, 0..1), heading, r g b a, u1 v1 u2 v2 */
-#define DX_APP_PIC  "dexter_phone_app"
+static const char *const k_app_pic[2] = { "dexter_phone_app", "dexter_phone_app2" };   /* take turns */
 #define DX_RT_W 690   /* the size and format a working mod used on this build */
 #define DX_RT_H 1206
 #define DX_RT_FMT 28  /* RGBA8 */
@@ -3975,11 +4694,31 @@ static struct { CRITICAL_SECTION cs; uint8_t px[DX_APP_W * DX_APP_H * 4]; volati
 static struct {
     uint64_t ent[2];
     int rt, was, said_noent, said_up;
-    uint64_t key, look_at, check_at, up_at, up_n;
-    uint32_t tex;
+    uint64_t look_at, check_at, up_at, up_n;
+    struct { uint64_t key; uint32_t tex; dx_mark made, shown; } pic[2];   /* key 0: not made yet */
+    int cur;                                                              /* the one on the screen, -1 none */
+    int next;                                                             /* written, waiting for its turn, -1 none */
     LONG gen_up;
     long frames;
-} g_ph = { { 0, 0 }, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+} g_ph = { .rt = -1, .was = -1, .cur = -1, .next = -1 };
+static struct { int id; dx_mark off; } g_rt_old[4];   /* screens taken off a phone, freed when the game is done with them */
+
+static uint32_t ph_frame(void) {
+    uint64_t r[4];
+    return nat_call(NH_FRAME_COUNT, NULL, 0, r) ? (uint32_t)r[0] : 0;
+}
+
+/* script thread: free the screens that have been off the phone long enough */
+static void ph_free_old(uint64_t now) {
+    uint64_t r[4];
+    for (int i = 0; i < 4; i++) {
+        if (!g_rt_old[i].id || !dx_mark_past(&g_rt_old[i].off, ph_frame(), now, DX_PIC_REST_FRAMES, DX_PIC_REST_MS)) continue;
+        uint64_t id = (uint32_t)g_rt_old[i].id;
+        nat_call(NH_RT_DEALLOCATE, &id, 1, r);
+        dlog("phone app: DEXTER's old screen %d freed", g_rt_old[i].id);
+        g_rt_old[i].id = 0;
+    }
+}
 
 static DWORD WINAPI app_render_main(LPVOID unused) {
     (void)unused;
@@ -4030,6 +4769,8 @@ static void vise_table_update(void) {
             if (th) CloseHandle(th);
             else { dlog("phone app: render thread not started - no phone app"); ok = 0; }
         }
+        if (ok) dlog("phone app: arrow keys %s", dxk_install(GetModuleHandleW(NULL)) ? "are the app's while it is open"
+                     : "stay the phone's (the host does not read them the known way) - Enter still works");
         InterlockedExchange(&g_vui_state, ok ? 1 : -1);
         return;
     }
@@ -4068,10 +4809,15 @@ static void ph_detach(const char *why) {
         uint64_t a[4] = { g_ph.ent[0], g_ph.ent[1], 0, (uint32_t)g_ph.was };
         nat_call(NH_RT_ON_ENTITY, a, 4, r);
     }
-    uint64_t id = (uint32_t)g_ph.rt;
-    nat_call(NH_RT_DEALLOCATE, &id, 1, r);
-    dlog("phone app: display given back (%s): the phone's own screen %s, DEXTER's screen %d freed, drawn in %ld frames",
-         why, same && g_ph.was > 0 ? "put back on" : same ? "had none to put back" : "not put back (that phone is gone)", g_ph.rt, g_ph.frames);
+    int k = 0;
+    while (k < 4 && g_rt_old[k].id) k++;
+    if (k < 4) {   /* sprites into it may still be on their way to the render thread: freed later (ph_free_old) */
+        g_rt_old[k].id = g_ph.rt;
+        g_rt_old[k].off = (dx_mark){ ph_frame(), GetTickCount64(), 1 };
+    }
+    dlog("phone app: display given back (%s): the phone's own screen %s, DEXTER's screen %d %s, drawn in %ld frames, %llu pictures",
+         why, same && g_ph.was > 0 ? "put back on" : same ? "had none to put back" : "not put back (that phone is gone)", g_ph.rt,
+         k < 4 ? "is freed in a moment" : "is kept (too many waiting)", g_ph.frames, (unsigned long long)g_ph.up_n);
     g_ph.rt = -1;
     g_ph.ent[0] = g_ph.ent[1] = 0;
 }
@@ -4111,39 +4857,50 @@ static void ph_attach(uint64_t now) {
  * many times a frame, and the game draws only 400 script sprites a frame for every script together) */
 static void ph_paint(void) {
     static uint32_t last_frame;
-    if (g_ph.rt < 0 || !g_ph.key) return;
+    if (g_ph.rt < 0 || (g_ph.cur < 0 && g_ph.next < 0)) return;
     uint64_t r[4], id = (uint32_t)g_ph.rt, zero = 0;
-    if (nat_call(NH_FRAME_COUNT, NULL, 0, r)) {
-        if ((uint32_t)r[0] == last_frame) return;
-        last_frame = (uint32_t)r[0];
+    const uint32_t frame = ph_frame();
+    if (frame && frame == last_frame) return;
+    last_frame = frame;
+    const uint64_t now = GetTickCount64();
+    if (g_ph.next >= 0 && dx_mark_past(&g_ph.pic[g_ph.next].made, frame, now, DX_PIC_NEW_FRAMES, DX_PIC_NEW_MS)) {
+        g_ph.cur = g_ph.next;
+        g_ph.next = -1;
     }
+    if (g_ph.cur < 0) return;
     if (!nat_call(NH_SET_TEXT_RENDER_ID, &id, 1, r)) return;
-    const uint64_t s[15] = { g_ph.key, g_ph.tex, fcell(0.5f), fcell(0.5f), fcell(1.0f), fcell(1.0f), fcell(0.0f),
+    g_ph.pic[g_ph.cur].shown = (dx_mark){ frame, now, 1 };
+    const uint64_t s[15] = { g_ph.pic[g_ph.cur].key, g_ph.pic[g_ph.cur].tex, fcell(0.5f), fcell(0.5f), fcell(1.0f), fcell(1.0f), fcell(0.0f),
                              255, 255, 255, 255, fcell(0.0f), fcell(0.0f), fcell(1.0f), fcell(1.0f) };
     nat_call(NH_DRAW_SPRITE_KEY, s, 15, r);
     nat_call(NH_SET_TEXT_RENDER_ID, &zero, 1, r);
     g_ph.frames++;
 }
 
-/* the newest picture to VISE (not more than about once a second) */
+/* the newest picture to VISE, into the one of the two that is not on the screen */
 static void ph_upload(uint64_t now) {
     const LONG gen = g_pic.gen;
-    if (!gen || gen == g_ph.gen_up || now - g_ph.up_at < 300) return;
+    if (!gen || gen == g_ph.gen_up || now - g_ph.up_at < 300 || g_ph.next >= 0) return;
+    const int k = g_ph.cur == 0;   /* none on the screen yet: the first */
+    const uint32_t frame = ph_frame();
+    if (!dx_mark_past(&g_ph.pic[k].shown, frame, now, DX_PIC_REST_FRAMES, DX_PIC_REST_MS)) return;   /* still in use: next look */
     static uint8_t px[DX_APP_W * DX_APP_H * 4];
     EnterCriticalSection(&g_pic.cs);
     memcpy(px, g_pic.px, sizeof px);
     LeaveCriticalSection(&g_pic.cs);
     uint64_t key = 0;
-    const int r = g_vui.picture_rgba(g_vui.ctx, DX_APP_PIC, DX_APP_W, DX_APP_H, px, sizeof px, &key);
+    const int r = g_vui.picture_rgba(g_vui.ctx, k_app_pic[k], DX_APP_W, DX_APP_H, px, sizeof px, &key);
     g_ph.up_at = now;
     if (r != DX_VISE_OK || !key) {
         if (g_ph.said_up != r + 100) { g_ph.said_up = r + 100; dlog("phone app: VISE took no picture (%s) - trying again", dx_vise_err(r)); }
         return;
     }
-    if (!g_ph.key) dlog("phone app: picture %dx%d given to VISE (key 0x%llx, texture 0x%08x)", DX_APP_W, DX_APP_H,
-                        (unsigned long long)key, dx_joaat(DX_APP_PIC));
-    g_ph.key = key;
-    g_ph.tex = dx_joaat(DX_APP_PIC);
+    if (!g_ph.pic[k].key) dlog("phone app: picture %d, %dx%d, given to VISE (key 0x%llx, texture 0x%08x)", k + 1, DX_APP_W, DX_APP_H,
+                               (unsigned long long)key, dx_joaat(k_app_pic[k]));
+    g_ph.pic[k].key = key;
+    g_ph.pic[k].tex = dx_joaat(k_app_pic[k]);
+    g_ph.pic[k].made = (dx_mark){ frame, now, 1 };
+    g_ph.next = k;
     g_ph.gen_up = gen;
     g_ph.up_n++;
 }
@@ -4151,6 +4908,8 @@ static void ph_upload(uint64_t now) {
 static void app_close(const char *why) {
     if (!g_app_open) return;
     InterlockedExchange(&g_app_open, 0);
+    dxk_release();
+    if (dxk_slot) dlog("phone app: %ld key presses were the app's, not the game's", (long)InterlockedExchange(&dxk_kept, 0));
     if (g_ph.rt >= 0) ph_detach(why);
     else dlog("phone app: closed (%s) before DEXTER's screen was on the phone", why);
 }
@@ -4158,6 +4917,7 @@ static void app_close(const char *why) {
 /* script thread (scr_work): VISE makes pictures and the tile only with the game's script TLS */
 static void phone_app_script(uint64_t now) {
     g_app_next = now + 100;
+    ph_free_old(now);
     if (!g_cfg.phone_app) {
         app_close("phone_app=0");
         if (g_app.id) {
@@ -4210,11 +4970,16 @@ static void phone_app_script(uint64_t now) {
         g_app.opened_at = now;
         g_ph.said_noent = 0;
         g_ph.look_at = 0;
+        InterlockedExchange(&g_app_page, DX_APP_FILES);
+        InterlockedExchange(&g_app_cur, -1);
+        InterlockedExchange(&g_app_leave, 0);
         InterlockedExchange(&g_app_open, 1);
         dlog("phone app: opened");
     }
     if (!g_app_open) return;
     if (!open) { app_close("phone closed"); return; }
+    if (InterlockedExchange(&g_app_leave, 0)) { app_close("left arrow"); return; }
+    if (dxk_slot) dxk_hold(now);
     dx_vise_phone_app sel;
     memset(&sel, 0, sizeof sel);
     const int f = g_vui.phone_selected_app(g_vui.ctx, &sel);
@@ -4224,7 +4989,7 @@ static void phone_app_script(uint64_t now) {
     else if (now - g_app.lost_at > 400) { app_close("the phone left its home screen"); return; }
     ph_upload(now);
     if (g_ph.rt < 0) {
-        if (g_ph.key && now >= g_ph.look_at) ph_attach(now);
+        if ((g_ph.cur >= 0 || g_ph.next >= 0) && now >= g_ph.look_at) ph_attach(now);
     } else if (now >= g_ph.check_at) {   /* the phone swapped (another phone, a cutscene): onto the new one */
         g_ph.check_at = now + 1000;
         uint64_t cur[2];
@@ -4537,15 +5302,24 @@ static void poll_keys(void) {
     int fg = game_foreground();
     {   /* the phone app's Enter: the key itself, or the phone's own pick of the tile (one press gives both) */
         static int prev_enter;
-        static uint64_t acted_at;
+        static uint64_t key_at;
         const int enter = fg && (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
         const int edge = enter && !prev_enter;
         const int pick = InterlockedExchange(&g_app_pick, 0) != 0;
         prev_enter = enter;
-        if ((edge || pick) && g_app_open && !g_menu_open && GetTickCount64() - g_app.opened_at > 400 &&
-            (!acted_at || g_ticks - acted_at > 12)) {   /* not the press that opened the app */
-            acted_at = g_ticks;
-            app_track_next(edge ? "Enter" : "tile picked again");
+        const uint64_t now = GetTickCount64();
+        const int live = g_app_open && !g_menu_open;
+        if (live && now - g_app.opened_at > 400 &&   /* not the press that opened the app */
+            dx_app_press(edge, pick, now, &key_at)) {
+            if (edge && dxk_slot) app_key(DX_AK_ENTER);
+            else { app_next(edge ? "Enter" : "tile picked again"); InterlockedExchange(&g_app_cur, S.case_sel); }
+        }
+        static int prev_arrow[4];
+        static const int vk[4] = { VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT };   /* DX_AK_UP.. */
+        for (int i = 0; i < 4; i++) {
+            const int down = fg && (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
+            if (down && !prev_arrow[i] && live && dxk_slot) app_key(DX_AK_UP + i);
+            prev_arrow[i] = down;
         }
     }
     for (int i = 0; i < DX_K_COUNT; i++) {
@@ -4628,6 +5402,8 @@ static void publish(void) {
     }
     s.code_rule = g_cfg.code_rule; s.suspicion = g_cfg.suspicion; s.case_sel = S.case_sel; s.stalk_st = S.stalk_st;
     s.det_on = S.det_on; s.det_dist = S.det_dist; s.det_far_s = S.det.far_s;
+    s.m99 = g_cfg.m99; s.m99_left = m99_left(); s.room_ready = S.room_ready; s.slide_rank = g_cfg.slide_rank;
+    s.bay_bags = g_cfg.bay_bags; s.bay_found = g_cfg.bay_found; s.inner_voice = g_cfg.inner_voice;
     s.look_left = S.look_until ? dx_secs_left(GetTickCount64(), S.look_until) : 0; s.case_ped_dist = S.case_ped_dist;
     s.blood = (S.blood_spot ? 1 : 0) | (S.blood_trunk ? 2 : 0);
     s.cleaning = S.cleaning ? (S.clean_left + 29) / 30 : 0;
@@ -4641,17 +5417,23 @@ static void publish(void) {
     if (S.cam_ok && S.ppos_ok) {   /* world labels: marked suspect, blood, detective */
         dx_vec3 p, vp, vf;
         int k = S.case_sel;
-        if (k >= 0 && S.cases[k].on && S.cases[k].known && S.case_ped_dist >= 0 && S.case_ped_dist < 80 &&
-            dx_ent_pos(rd, S.cases[k].ent, &p) && s.lab_n < 4) {
+        if (S.m99.state && dx_ent_pos(rd, S.target, &p) && dx_dist(S.ppos, p) < 80 && s.lab_n < DX_LABS) {
+            s.labs[s.lab_n].kind = DX_LB_SLEEP; s.labs[s.lab_n++].pos = dx_add(p, dx_v3(0, 0, 0.9f));
+        } else if (k >= 0 && S.cases[k].on && S.cases[k].known && S.case_ped_dist >= 0 && S.case_ped_dist < 80 &&
+            dx_ent_pos(rd, S.cases[k].ent, &p) && s.lab_n < DX_LABS) {
             s.labs[s.lab_n].kind = DX_LB_GUILTY; s.labs[s.lab_n++].pos = dx_add(p, dx_v3(0, 0, 1.2f));
         }
-        if (S.blood_spot && dx_dist(S.ppos, S.blood_pos) < 40 && s.lab_n < 4) {
-            s.labs[s.lab_n].kind = DX_LB_BLOOD; s.labs[s.lab_n++].pos = dx_add(S.blood_pos, dx_v3(0, 0, 0.3f));
+        const dx_vec3 bl = S.blood_spot ? S.blood_pos : S.slide.at;   /* on the plastic only the slide is left */
+        if ((S.blood_spot || S.slide.on) && dx_dist(S.ppos, bl) < 40 && s.lab_n < DX_LABS) {
+            s.labs[s.lab_n].kind = DX_LB_BLOOD; s.labs[s.lab_n++].pos = dx_add(bl, dx_v3(0, 0, 0.3f));
         }
-        if (S.blood_trunk && veh_rear(S.blood_car, &p, &vp, &vf) && dx_dist(S.ppos, p) < 40 && s.lab_n < 4) {
+        if (S.blood_trunk && veh_rear(S.blood_car, &p, &vp, &vf) && dx_dist(S.ppos, p) < 40 && s.lab_n < DX_LABS) {
             s.labs[s.lab_n].kind = DX_LB_TRUNK; s.labs[s.lab_n++].pos = dx_add(p, dx_v3(0, 0, 0.9f));
         }
-        if (S.det_on && S.det_dist < 60 && dx_ent_pos(rd, S.det_ent, &p) && s.lab_n < 4) {
+        if (S.room_ready && dx_dist(S.ppos, g_cfg.room) < 40 && s.lab_n < DX_LABS) {
+            s.labs[s.lab_n].kind = DX_LB_ROOM; s.labs[s.lab_n++].pos = g_cfg.room;
+        }
+        if (S.det_on && S.det_dist < 60 && dx_ent_pos(rd, S.det_ent, &p) && s.lab_n < DX_LABS) {
             s.labs[s.lab_n].kind = DX_LB_DET; s.labs[s.lab_n++].pos = dx_add(p, dx_v3(0, 0, 1.8f));
         }
     }
@@ -4672,6 +5454,15 @@ static void publish(void) {
     s.st_done = g_cfg.stats.done; s.st_late = g_cfg.stats.late; s.st_best = g_cfg.stats.best_s; s.st_avg = dx_stats_avg(&g_cfg.stats);
     memcpy(s.hist, g_hist, sizeof s.hist);
     s.hist_n = g_hist_n;
+    memcpy(s.slides, g_slides, sizeof s.slides);
+    s.slide_n = g_slide_n; s.slide_total = g_slide_total;
+    s.app_page = (int)g_app_page;
+    s.app_keys = dxk_slot != NULL;
+    {
+        int on[DX_CASES];
+        app_files_on(on);
+        s.app_cur = dx_app_cur(on, (int)g_app_cur, S.case_sel);
+    }
     s.police_on = g_cfg.police_on; s.wanted_max = g_cfg.wanted_max;
     LeaveCriticalSection(&g_cfg_cs);
     s.wanted_cur = S.wanted_cur; s.wanted_score = S.wanted_score; s.wit_game = S.wit_game; s.nat_n = g_nat_ready ? g_nat_n : 0;
@@ -4730,10 +5521,13 @@ static void tick(void) {
         g_stage = "board_update"; board_update();
         g_stage = "stalk_update"; stalk_update();
         g_stage = "clean_update"; clean_update();
+        g_stage = "m99_update"; move_update(); m99_update(); room_update();
+        g_stage = "world_update"; world_update();
         g_stage = "det_update"; det_update();
         g_stage = "look_update"; look_update();
         g_stage = "mb_publish"; mb_publish();
-        if (g_cfg.hud_on || g_menu_open || S.case_sel >= 0 || S.blood_spot || S.blood_trunk || S.det_on) update_camera();
+        if (g_cfg.hud_on || g_menu_open || S.case_sel >= 0 || S.blood_spot || S.blood_trunk || S.det_on || S.m99.state || S.room_ready || S.slide.on)
+            update_camera();
         run_probes();
     }
 
@@ -4799,6 +5593,14 @@ static void menu_activate(int action) {
         LeaveCriticalSection(&g_cfg_cs);
         cfg_save();
         dlog("setting changed: night_only=%d time_limit_min=%d police_on=%d", g_cfg.night_only, g_cfg.time_limit_min, g_cfg.police_on);
+        return;
+    }
+    if (action == DX_A_SET_VOICE) {
+        EnterCriticalSection(&g_cfg_cs);
+        g_cfg.inner_voice = !g_cfg.inner_voice;
+        LeaveCriticalSection(&g_cfg_cs);
+        cfg_save();
+        dlog("setting changed: inner_voice=%d", g_cfg.inner_voice);
         return;
     }
     if (action == DX_A_SET_CODE) {
@@ -5037,6 +5839,8 @@ static DWORD WINAPI overlay_thread(LPVOID unused) {
             dx_key_name(s.keys[DX_K_ACTION], kn, 16);
             switch (s.labs[i].kind) {
             case DX_LB_GUILTY: dx_wfmt(t, 48, L"%ls", S(STR_LB_GUILTY)); break;
+            case DX_LB_SLEEP: dx_wfmt(t, 48, S(STR_LB_SLEEP), s.m99_left / 60, s.m99_left % 60); break;
+            case DX_LB_ROOM: dx_wfmt(t, 48, L"%ls", S(STR_LB_ROOM)); break;
             case DX_LB_BLOOD: dx_wfmt(t, 48, S(STR_LB_BLOOD), kn); break;
             case DX_LB_TRUNK: dx_wfmt(t, 48, S(STR_LB_TRUNK), kn); break;
             default: dx_wfmt(t, 48, L"%ls", S(STR_LB_DET)); break;
@@ -5077,6 +5881,7 @@ static DWORD WINAPI init_thread(LPVOID unused) {
     cfg_save();
     cfg_log_keys();
     hist_load();
+    slides_load();
     make_hint();
     publish();
     CloseHandle(CreateThread(NULL, 0, overlay_thread, NULL, 0, NULL));
@@ -5129,6 +5934,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         _snwprintf(g_ini, MAX_PATH, L"%lsdexter.ini", dir);
         _snwprintf(g_logpath, MAX_PATH, L"%lsdexter.log", dir);
         _snwprintf(g_histpath, MAX_PATH, L"%lsdexter_history.txt", dir);
+        _snwprintf(g_slidepath, MAX_PATH, L"%lsdexter_slides.txt", dir);
         {   /* keep the last 3 runs' logs: the launcher starts the game twice, a crash and a restart must not wipe a session */
             wchar_t a[MAX_PATH], b[MAX_PATH];
             static const wchar_t *const gen[3] = { L"dexter.prev.log", L"dexter.prev2.log", L"dexter.prev3.log" };
@@ -5148,6 +5954,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
     } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
         /* FreeLibrary (not process exit): undo the patch so the game does not call into freed code */
         InterlockedExchange(&g_quit, 1);
+        dxk_uninstall();
         if (g_hooked && g_base) {
             DWORD old;
             uint64_t cs = g_base + k_pairs[0].cs;

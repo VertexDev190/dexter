@@ -97,6 +97,22 @@ enum {
     STR_T_DET_GONE, STR_T_SUS_FULL, STR_HN_CLEAN, STR_HN_CLEAN_TRUNK, STR_HN_CASE_AREA, STR_HN_CASE_NEAR,
     /* PandaMart-inspired: police look away, begging, map blips */
     STR_A_LOOKAWAY, STR_V_LOOK_LEFT, STR_T_LOOK_ON, STR_T_LOOK_OFF, STR_T_LOOK_ACTIVE, STR_T_LOOK_WANTED, STR_T_BEG, STR_T_BAGS_FIRST,
+    /* blood slides */
+    STR_SEC_SLIDES, STR_L_SLIDES, STR_V_SLIDES, STR_V_SLIDES_NONE, STR_V_SLIDES_HOW, STR_HN_SLIDE, STR_T_SLIDE, STR_T_SLIDE_FAIL,
+    STR_APP_HINT_BOX, STR_APP_HINT_STOP, STR_APP_HINT_BACK,
+    STR_APP_KEYS, STR_APP_KEYS_ON, STR_APP_KEYS_NONE, STR_APP_KEYS_BOX,
+    /* M99 needle */
+    STR_A_M99, STR_V_M99, STR_T_M99_BOUGHT, STR_T_M99_FULL, STR_T_M99_DOWN, STR_T_M99_FRONT, STR_T_M99_FAIL, STR_T_M99_WOKE,
+    STR_T_M99_DAY, STR_T_M99_INCAR, STR_T_M99_INROOM, STR_T_M99_SELF, STR_T_MOVE_FAIL, STR_HN_M99, STR_HN_M99_FRONT, STR_HN_M99_LOAD, STR_HN_M99_DOWN,
+    STR_HN_M99_NOROOM, STR_HN_M99_CAR, STR_HN_M99_UNLOAD, STR_HN_M99_FINISH, STR_LB_SLEEP, STR_T_TARGET_CASE,
+    /* the room on plastic */
+    STR_L_PLASTIC, STR_V_PLASTIC_ON, STR_HN_LAY, STR_T_LAYING, STR_T_LAID, STR_T_LAY_ABORT, STR_T_ROOM_USED, STR_LB_ROOM,
+    /* rain, the bay */
+    STR_T_RAIN, STR_T_RAIN_SLIDE, STR_T_RAIN_DONE, STR_T_RAIN_LOST,
+    STR_HN_THROW_NEAR, STR_T_BAG_NEAR, STR_T_BAG_FOUND, STR_T_BAY_NAME, STR_L_BAY, STR_V_BAY, STR_V_BAY_NAMED,
+    /* slide ranks, inner voice */
+    STR_RANK_1, STR_RANK_2, STR_RANK_3, STR_T_RANK, STR_T_RANK_OFF, STR_L_RANK, STR_V_RANK_NEXT, STR_V_RANK_TOP, STR_L_VOICE,
+    STR_VO_FIRST, STR_VO_LAST = STR_VO_FIRST + 26,   /* three lines an event, in the order of DX_VO_TRAIL.. */
     STR_COUNT
 };
 
@@ -270,6 +286,56 @@ static const wchar_t *const k_str_tr[STR_COUNT] = {
     [STR_T_LOOK_ACTIVE] = L"Zaten aktif: %d:%02d kaldı", [STR_T_LOOK_WANTED] = L"Aranırken olmaz: önce rüşvet ver",
     [STR_T_BEG] = L"%hs ellerini kaldırdı. Yalvarıyor...",
     [STR_T_BAGS_FIRST] = L"Önce önceki işi bitir: %d torba hâlâ dışarıda",
+    [STR_SEC_SLIDES] = L"KAN LAMLARI", [STR_L_SLIDES] = L"Kutuda", [STR_V_SLIDES] = L"%d lam", [STR_V_SLIDES_NONE] = L"Kutu boş",
+    [STR_V_SLIDES_HOW] = L"SHRED'den sonra kanın yanında lam al", [STR_HN_SLIDE] = L"%ls: kan lamı al (%hs)",
+    [STR_T_SLIDE] = L"KAN LAMI: %hs kutuda (%d lam)", [STR_T_SLIDE_FAIL] = L"Kan lamı kaydedilemedi",
+    [STR_APP_HINT_BOX] = L"kan lamı kutusu", [STR_APP_HINT_STOP] = L"dosyalar, takibi bırak", [STR_APP_HINT_BACK] = L"dosyalar",
+    [STR_APP_KEYS] = L"↑↓ seç · ENTER takip et · → lamlar · ← çık", [STR_APP_KEYS_ON] = L"↑↓ seç · ENTER bırak · → lamlar · ← çık",
+    [STR_APP_KEYS_NONE] = L"→ lamlar · ← çık", [STR_APP_KEYS_BOX] = L"← dosyalar",
+
+    [STR_A_M99] = L"M99 iğnesi", [STR_V_M99] = L"$%d · %d/%d sende", [STR_T_M99_BOUGHT] = L"M99 iğnesi alındı (%d tane)",
+    [STR_T_M99_FULL] = L"En fazla %d iğne taşıyabilirsin", [STR_T_M99_DOWN] = L"%ls bayıldı: %d dakikan var",
+    [STR_T_M99_FRONT] = L"İğneyi gördü! Arkasından yaklaş, şüphe +%d", [STR_T_M99_FAIL] = L"İğne tutmadı, sana geri verildi",
+    [STR_T_M99_WOKE] = L"Uyandı! Seni gördü, şüphe +%d", [STR_T_M99_DAY] = L"Gündüz olmaz: geceyi bekle",
+    [STR_T_M99_INCAR] = L"Arabada. Odaya götür", [STR_T_M99_INROOM] = L"Odada. Naylonu serdiysen işi bitir",
+    [STR_T_M99_SELF] = L"Olmadı, işi kendin bitir", [STR_T_MOVE_FAIL] = L"Odaya taşınamadı, bir daha dene", [STR_HN_M99] = L"%ls: M99 iğnesi (%d tane)",
+    [STR_HN_M99_FRONT] = L"İğne için arkasına geç", [STR_HN_M99_LOAD] = L"%ls: arabaya koy (%d:%02d)",
+    [STR_HN_M99_DOWN] = L"Baygın (%d:%02d) · yanına araba getir", [STR_HN_M99_NOROOM] = L"Baygın (%d:%02d) · önce %ls ile odanı seç",
+    [STR_HN_M99_CAR] = L"Odaya sür: %.0f m (%d:%02d)", [STR_HN_M99_UNLOAD] = L"%ls: odaya taşı", [STR_HN_M99_FINISH] = L"%ls: işi bitir",
+    [STR_LB_SLEEP] = L"BAYGIN %d:%02d", [STR_T_TARGET_CASE] = L"HEDEF: %hs (başkası için bir daha bas)",
+
+    [STR_L_PLASTIC] = L"Naylon", [STR_V_PLASTIC_ON] = L"serili", [STR_HN_LAY] = L"%ls: odaya naylon ser",
+    [STR_T_LAYING] = L"Naylon seriliyor... %d sn", [STR_T_LAID] = L"Oda hazır: kan bırakmaz, +$%d",
+    [STR_T_LAY_ABORT] = L"Naylon yarım kaldı", [STR_T_ROOM_USED] = L"Naylon işe yaradı: yerde kan yok, +$%d", [STR_LB_ROOM] = L"ODA HAZIR",
+
+    [STR_T_RAIN] = L"Yağmur kanı yıkıyor", [STR_T_RAIN_SLIDE] = L"Yağmur kanı yıkıyor! Lamı hemen al",
+    [STR_T_RAIN_DONE] = L"Yağmur kanı temizledi", [STR_T_RAIN_LOST] = L"Yağmur kanı temizledi, lam da gitti",
+    [STR_HN_THROW_NEAR] = L"%ls: at (%d/4) · kıyıya yakın %.0f/%.0f m", [STR_T_BAG_NEAR] = L"Kıyıya yakın attın: bu torba bulunabilir",
+    [STR_T_BAG_FOUND] = L"HABER: Körfezde bir torba bulundu, şüphe +%d", [STR_T_BAY_NAME] = L"HABER: Basın sana \"Körfez Kasabı\" diyor, şüphe +%d",
+    [STR_L_BAY] = L"Körfezde bulunan torba", [STR_V_BAY] = L"%d (sığ suda %d)", [STR_V_BAY_NAMED] = L"%d (sığ suda %d) · Körfez Kasabı",
+
+    [STR_RANK_1] = L"Titiz", [STR_RANK_2] = L"Koleksiyoncu", [STR_RANK_3] = L"Arşivci",
+    [STR_T_RANK] = L"YENİ UNVAN: %ls  +$%d", [STR_T_RANK_OFF] = L"YENİ UNVAN: %ls  +$%d, market -%%%d",
+    [STR_L_RANK] = L"Unvan", [STR_V_RANK_NEXT] = L"%ls · sıradaki: %d lam", [STR_V_RANK_TOP] = L"%ls · market -%%%d",
+    [STR_L_VOICE] = L"İç ses",
+    [STR_VO_FIRST + 0] = L"Adımlarını sayıyorum. O hiçbir şey saymıyor.", [STR_VO_FIRST + 1] = L"Herkesin bir rutini var. Bu iyi haber.",
+    [STR_VO_FIRST + 2] = L"Acele yok. Sabır da bir alet.",
+    [STR_VO_FIRST + 3] = L"Dosyadaki isim artık bir yüz.", [STR_VO_FIRST + 4] = L"Evet, bu o. Şüphem kalmadı.",
+    [STR_VO_FIRST + 5] = L"Gerisi sadece yer ve zaman meselesi.",
+    [STR_VO_FIRST + 6] = L"Gürültü yok, telaş yok. Güzel.", [STR_VO_FIRST + 7] = L"Beş dakikam var. Yeter de artar.",
+    [STR_VO_FIRST + 8] = L"Uyusun. Konuşma sırası bende.",
+    [STR_VO_FIRST + 9] = L"Her köşe kapalı. Düzen beni sakinleştiriyor.", [STR_VO_FIRST + 10] = L"Naylonun hışırtısı. Artık hazırım.",
+    [STR_VO_FIRST + 11] = L"Temiz oda, temiz iş.",
+    [STR_VO_FIRST + 12] = L"Şehir bu gece biraz daha hafif.", [STR_VO_FIRST + 13] = L"Bir dosya kapandı. Çekmecede yer açıldı.",
+    [STR_VO_FIRST + 14] = L"Kimse fark etmeyecek. Plan da buydu.",
+    [STR_VO_FIRST + 15] = L"Hayır. Bu kişi dosyada yoktu.", [STR_VO_FIRST + 16] = L"Tek bir kuralım vardı. Onu ben bozdum.",
+    [STR_VO_FIRST + 17] = L"Bu hatanın bahanesi yok.",
+    [STR_VO_FIRST + 18] = L"Küçük bir damla, uzun bir hikaye.", [STR_VO_FIRST + 19] = L"Kutuda bir yer daha doldu.",
+    [STR_VO_FIRST + 20] = L"Hatıra değil bu. Kayıt.",
+    [STR_VO_FIRST + 21] = L"Biri ödevini iyi yapmış. Dikkat.", [STR_VO_FIRST + 22] = L"Aynadaki o farlar tesadüf değil.",
+    [STR_VO_FIRST + 23] = L"Sakin görün. Normal insanlar sakindir.",
+    [STR_VO_FIRST + 24] = L"Hava karardı. Mesaim başlıyor.", [STR_VO_FIRST + 25] = L"Geceleri kimse kimseye bakmaz.",
+    [STR_VO_FIRST + 26] = L"Şehir uyuyor. Ben uyumuyorum.",
 };
 
 static const wchar_t *const k_str_en[STR_COUNT] = {
@@ -442,6 +508,56 @@ static const wchar_t *const k_str_en[STR_COUNT] = {
     [STR_T_LOOK_ACTIVE] = L"Already active: %d:%02d left", [STR_T_LOOK_WANTED] = L"Not while wanted: use a bribe first",
     [STR_T_BEG] = L"%hs raises their hands. Begging...",
     [STR_T_BAGS_FIRST] = L"Finish the last job first: %d bags still out",
+    [STR_SEC_SLIDES] = L"BLOOD SLIDES", [STR_L_SLIDES] = L"In the box", [STR_V_SLIDES] = L"%d slides", [STR_V_SLIDES_NONE] = L"The box is empty",
+    [STR_V_SLIDES_HOW] = L"After SHRED, take a slide at the blood", [STR_HN_SLIDE] = L"%ls: take a blood slide (%hs)",
+    [STR_T_SLIDE] = L"BLOOD SLIDE: %hs is in the box (%d)", [STR_T_SLIDE_FAIL] = L"The blood slide could not be saved",
+    [STR_APP_HINT_BOX] = L"blood slide box", [STR_APP_HINT_STOP] = L"files, stop tracking", [STR_APP_HINT_BACK] = L"files",
+    [STR_APP_KEYS] = L"↑↓ pick · ENTER track · → slides · ← exit", [STR_APP_KEYS_ON] = L"↑↓ pick · ENTER let go · → slides · ← exit",
+    [STR_APP_KEYS_NONE] = L"→ slides · ← exit", [STR_APP_KEYS_BOX] = L"← files",
+
+    [STR_A_M99] = L"M99 needle", [STR_V_M99] = L"$%d · you have %d/%d", [STR_T_M99_BOUGHT] = L"M99 needle bought (%d)",
+    [STR_T_M99_FULL] = L"You can carry %d needles at most", [STR_T_M99_DOWN] = L"%ls is out: you have %d minutes",
+    [STR_T_M99_FRONT] = L"They saw the needle! Come from behind, suspicion +%d", [STR_T_M99_FAIL] = L"The needle did not work, you get it back",
+    [STR_T_M99_WOKE] = L"Awake, and saw you! Suspicion +%d", [STR_T_M99_DAY] = L"Not by day: wait for the night",
+    [STR_T_M99_INCAR] = L"In the car. Drive to the room", [STR_T_M99_INROOM] = L"In the room. Plastic down? Then finish it",
+    [STR_T_M99_SELF] = L"That did not work, finish it yourself", [STR_T_MOVE_FAIL] = L"Could not move them to the room, try again", [STR_HN_M99] = L"%ls: M99 needle (%d left)",
+    [STR_HN_M99_FRONT] = L"Get behind them for the needle", [STR_HN_M99_LOAD] = L"%ls: put them in the car (%d:%02d)",
+    [STR_HN_M99_DOWN] = L"Out cold (%d:%02d) · bring a car", [STR_HN_M99_NOROOM] = L"Out cold (%d:%02d) · set your room with %ls first",
+    [STR_HN_M99_CAR] = L"Drive to the room: %.0f m (%d:%02d)", [STR_HN_M99_UNLOAD] = L"%ls: carry them in", [STR_HN_M99_FINISH] = L"%ls: finish it",
+    [STR_LB_SLEEP] = L"OUT %d:%02d", [STR_T_TARGET_CASE] = L"TARGET: %hs (press again for someone else)",
+
+    [STR_L_PLASTIC] = L"Plastic", [STR_V_PLASTIC_ON] = L"down", [STR_HN_LAY] = L"%ls: lay plastic in the room",
+    [STR_T_LAYING] = L"Laying plastic... %d s", [STR_T_LAID] = L"The room is ready: no blood, +$%d",
+    [STR_T_LAY_ABORT] = L"The plastic is only half down", [STR_T_ROOM_USED] = L"The plastic did its job: no blood, +$%d", [STR_LB_ROOM] = L"ROOM READY",
+
+    [STR_T_RAIN] = L"The rain is washing the blood away", [STR_T_RAIN_SLIDE] = L"The rain is washing the blood away! Take the slide now",
+    [STR_T_RAIN_DONE] = L"The rain cleaned the scene", [STR_T_RAIN_LOST] = L"The rain cleaned the scene, the slide is gone too",
+    [STR_HN_THROW_NEAR] = L"%ls: throw (%d/4) · near the shore %.0f/%.0f m", [STR_T_BAG_NEAR] = L"Near the shore: this bag may be found",
+    [STR_T_BAG_FOUND] = L"NEWS: A bag was found in the bay, suspicion +%d", [STR_T_BAY_NAME] = L"NEWS: The press calls you the \"Bay Butcher\", suspicion +%d",
+    [STR_L_BAY] = L"Bags found in the bay", [STR_V_BAY] = L"%d (%d in shallow water)", [STR_V_BAY_NAMED] = L"%d (%d in shallow water) · Bay Butcher",
+
+    [STR_RANK_1] = L"Careful", [STR_RANK_2] = L"Collector", [STR_RANK_3] = L"Archivist",
+    [STR_T_RANK] = L"NEW TITLE: %ls  +$%d", [STR_T_RANK_OFF] = L"NEW TITLE: %ls  +$%d, market -%d%%",
+    [STR_L_RANK] = L"Title", [STR_V_RANK_NEXT] = L"%ls · next: %d slides", [STR_V_RANK_TOP] = L"%ls · market -%d%%",
+    [STR_L_VOICE] = L"Inner voice",
+    [STR_VO_FIRST + 0] = L"I count every step. They count nothing.", [STR_VO_FIRST + 1] = L"Everyone has a routine. That is good news.",
+    [STR_VO_FIRST + 2] = L"No hurry. Patience is a tool too.",
+    [STR_VO_FIRST + 3] = L"The name in the file has a face now.", [STR_VO_FIRST + 4] = L"Yes, that is the one. No doubt left.",
+    [STR_VO_FIRST + 5] = L"The rest is only a matter of place and time.",
+    [STR_VO_FIRST + 6] = L"No noise, no fuss. Good.", [STR_VO_FIRST + 7] = L"Five minutes. More than I need.",
+    [STR_VO_FIRST + 8] = L"Let them sleep. It is my turn to talk.",
+    [STR_VO_FIRST + 9] = L"Every corner covered. Order calms me down.", [STR_VO_FIRST + 10] = L"The rustle of plastic. Now I am ready.",
+    [STR_VO_FIRST + 11] = L"A clean room for a clean job.",
+    [STR_VO_FIRST + 12] = L"The city is a little lighter tonight.", [STR_VO_FIRST + 13] = L"One file closed. There is room in the drawer.",
+    [STR_VO_FIRST + 14] = L"Nobody will notice. That was the plan.",
+    [STR_VO_FIRST + 15] = L"No. This one was not in the file.", [STR_VO_FIRST + 16] = L"I had one rule. I broke it myself.",
+    [STR_VO_FIRST + 17] = L"There is no excuse for this one.",
+    [STR_VO_FIRST + 18] = L"A small drop, a long story.", [STR_VO_FIRST + 19] = L"One more place in the box is taken.",
+    [STR_VO_FIRST + 20] = L"Not a souvenir. A record.",
+    [STR_VO_FIRST + 21] = L"Someone did their homework. Careful.", [STR_VO_FIRST + 22] = L"Those headlights in the mirror are no accident.",
+    [STR_VO_FIRST + 23] = L"Look calm. Normal people are calm.",
+    [STR_VO_FIRST + 24] = L"It is dark. My shift begins.", [STR_VO_FIRST + 25] = L"At night nobody looks at anybody.",
+    [STR_VO_FIRST + 26] = L"The city sleeps. I do not.",
 };
 
 static const wchar_t *const *const k_str_tables[DX_LANG_COUNT] = { k_str_tr, k_str_en };

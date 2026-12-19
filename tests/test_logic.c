@@ -571,6 +571,134 @@ int main(void) {
     CHECK(!dx_beg_ready(1, 1, 3.0f));
     CHECK(!dx_beg_ready(1, 0, -1.0f));
 
+    {   /* blood slides: the file's line and back */
+        dx_slide a = { "2026-12-19", "Daria Castell", DX_SIN_KILLER, "23:14" }, b;
+        char l[128];
+        CHECK(dx_slide_format(&a, l, sizeof l));
+        CHECK(strcmp(l, "2026-12-19 | Daria Castell | killer | 23:14") == 0);
+        for (int i = 0; i < DX_SIN_COUNT; i++) {
+            a.sin = i;
+            CHECK(dx_slide_format(&a, l, sizeof l) && dx_slide_parse(l, &b) && b.sin == i);
+        }
+        CHECK(strcmp(b.date, a.date) == 0 && strcmp(b.name, a.name) == 0 && strcmp(b.clock, a.clock) == 0);
+        CHECK(dx_slide_parse("2026-12-19 | Wade Dunn | drunk driver | ?\r\n", &b) && b.sin == DX_SIN_DRUNK && strcmp(b.clock, "?") == 0);
+        CHECK(!dx_slide_parse("", &b));
+        CHECK(!dx_slide_parse("2026-12-19 | Wade Dunn | killer", &b));                 /* a cut line */
+        CHECK(!dx_slide_parse("2026-12-19 | Wade Dunn | kille | 23:14", &b));          /* no such sin */
+        CHECK(!dx_slide_parse("2026-12-19 | Wade Dunn | killers | 23:14", &b));
+        CHECK(!dx_slide_parse("19.12.2026 | Wade Dunn | killer | 23:14", &b));         /* not our date */
+        CHECK(!dx_slide_parse("2026-12-19 | A name that is far too long for it | killer | 23:14", &b));
+        a.sin = DX_SIN_COUNT;
+        CHECK(!dx_slide_format(&a, l, sizeof l));
+        a.sin = 0;
+        CHECK(!dx_slide_format(&a, l, 20));                                            /* no room */
+    }
+    {   /* Enter in the phone app: files 1 and 3 are open */
+        const int on[DX_CASES] = { 1, 0, 1 }, none[DX_CASES] = { 0, 0, 0 };
+        int s = -1, p = DX_APP_FILES;
+        dx_app_next(on, s, p, &s, &p); CHECK(s == 0 && p == DX_APP_FILES);
+        dx_app_next(on, s, p, &s, &p); CHECK(s == 2 && p == DX_APP_FILES);
+        dx_app_next(on, s, p, &s, &p); CHECK(s == 2 && p == DX_APP_BOX);               /* still tracked behind the box */
+        dx_app_next(on, s, p, &s, &p); CHECK(s == -1 && p == DX_APP_FILES);
+        dx_app_next(on, s, p, &s, &p); CHECK(s == 0 && p == DX_APP_FILES);
+        s = -1;
+        dx_app_next(none, s, p, &s, &p); CHECK(s == -1 && p == DX_APP_BOX);            /* nothing open: files <-> box */
+        dx_app_next(none, s, p, &s, &p); CHECK(s == -1 && p == DX_APP_FILES);
+    }
+
+    {   /* one Enter: the key, then the phone's pick ~0.3 s later - counted once */
+        uint64_t at = 0;
+        CHECK(dx_app_press(1, 0, 5000, &at));
+        CHECK(!dx_app_press(0, 1, 5281, &at));
+        CHECK(!dx_app_press(0, 1, 5375, &at));
+        CHECK(dx_app_press(1, 0, 5500, &at));      /* a quick second press counts */
+        CHECK(!dx_app_press(0, 1, 5790, &at));
+        CHECK(dx_app_press(0, 1, 9000, &at));      /* a pad: only the pick */
+        CHECK(!dx_app_press(0, 0, 9100, &at));
+        at = 0;
+        CHECK(dx_app_press(0, 1, 100, &at));
+    }
+    {   /* when a picture may be written again */
+        dx_mark m = { 0, 0, 0 };
+        CHECK(dx_mark_past(&m, 0, 0, DX_PIC_REST_FRAMES, DX_PIC_REST_MS));                  /* never shown */
+        m = (dx_mark){ 1000, 50000, 1 };
+        CHECK(!dx_mark_past(&m, 1000, 50000, DX_PIC_REST_FRAMES, DX_PIC_REST_MS));
+        CHECK(!dx_mark_past(&m, 1005, 52000, DX_PIC_REST_FRAMES, DX_PIC_REST_MS));          /* a hitch: time alone is not enough */
+        CHECK(!dx_mark_past(&m, 1060, 50400, DX_PIC_REST_FRAMES, DX_PIC_REST_MS));          /* nor frames alone */
+        CHECK(dx_mark_past(&m, 1030, 50500, DX_PIC_REST_FRAMES, DX_PIC_REST_MS));
+        m.frame = 0xFFFFFFF0u;
+        CHECK(dx_mark_past(&m, 20, 51000, DX_PIC_REST_FRAMES, DX_PIC_REST_MS));             /* the frame number wraps */
+    }
+
+    {   /* the arrow keys in the phone app: files 1 and 3 are open, 3 is tracked */
+        const int on[DX_CASES] = { 1, 0, 1 }, none[DX_CASES] = { 0, 0, 0 };
+        int c = -1, p = DX_APP_FILES;
+        CHECK(dx_app_cur(on, -1, 2) == 2 && dx_app_cur(on, -1, -1) == 0 && dx_app_cur(on, 1, -1) == 0 && dx_app_cur(none, 1, 1) == -1);
+        CHECK(dx_app_key(on, 2, DX_AK_UP, &c, &p) == DX_AD_MOVED && c == 0);           /* from the tracked one, over the empty slot */
+        CHECK(dx_app_key(on, 2, DX_AK_UP, &c, &p) == DX_AD_NONE && c == 0);            /* the top */
+        CHECK(dx_app_key(on, 2, DX_AK_ENTER, &c, &p) == DX_AD_TOGGLE && c == 0);
+        CHECK(dx_app_key(on, 0, DX_AK_DOWN, &c, &p) == DX_AD_MOVED && c == 2);
+        CHECK(dx_app_key(on, 0, DX_AK_DOWN, &c, &p) == DX_AD_NONE && c == 2);
+        CHECK(dx_app_key(on, 0, DX_AK_RIGHT, &c, &p) == DX_AD_MOVED && p == DX_APP_BOX);
+        CHECK(dx_app_key(on, 0, DX_AK_ENTER, &c, &p) == DX_AD_NONE && p == DX_APP_BOX);  /* Enter in the box tracks nothing */
+        CHECK(dx_app_key(on, 0, DX_AK_RIGHT, &c, &p) == DX_AD_NONE && p == DX_APP_BOX);
+        CHECK(dx_app_key(on, 0, DX_AK_LEFT, &c, &p) == DX_AD_MOVED && p == DX_APP_FILES && c == 2);
+        CHECK(dx_app_key(on, 0, DX_AK_LEFT, &c, &p) == DX_AD_LEAVE);
+        CHECK(dx_app_key(none, -1, DX_AK_ENTER, &c, &p) == DX_AD_NONE && c == -1);
+        CHECK(dx_app_key(none, -1, DX_AK_DOWN, &c, &p) == DX_AD_NONE);
+        CHECK(dx_app_key(none, -1, DX_AK_RIGHT, &c, &p) == DX_AD_MOVED && p == DX_APP_BOX);
+    }
+
+    {   /* M99 needle */
+        dx_m_in c;
+        memset(&c, 0, sizeof c);
+        c.needles = 1; c.state = DX_MS_AWAKE; c.dist = 1.2f; c.behind = 1; c.body_room = 900; c.you_room = 900;
+        CHECK(dx_m99_what(&c) == DX_M_INJECT);
+        c.behind = 0; CHECK(dx_m99_what(&c) == DX_M_FRONT);
+        c.behind = 1; c.dist = 2.4f; CHECK(dx_m99_what(&c) == DX_M_NONE);
+        c.dist = -1; CHECK(dx_m99_what(&c) == DX_M_NONE);
+        c.dist = 1.2f; c.needles = 0; CHECK(dx_m99_what(&c) == DX_M_NONE);
+        c.state = DX_MS_DOWN; CHECK(dx_m99_what(&c) == DX_M_NONE);                 /* no car near */
+        c.car_near = 1; CHECK(dx_m99_what(&c) == DX_M_LOAD);
+        c.body_room = 3; CHECK(dx_m99_what(&c) == DX_M_LOAD);                      /* distance to a room that is not set */
+        c.room_set = 1; CHECK(dx_m99_what(&c) == DX_M_FINISH);                     /* in the room: not back into the car */
+        c.dist = 4; CHECK(dx_m99_what(&c) == DX_M_NONE);
+        c.state = DX_MS_CAR; CHECK(dx_m99_what(&c) == DX_M_NONE);
+        c.you_room = 20; CHECK(dx_m99_what(&c) == DX_M_UNLOAD);
+        c.room_set = 0; CHECK(dx_m99_what(&c) == DX_M_NONE);
+        /* behind: a ped at the origin looking along +y */
+        const dx_vec3 o = dx_v3(0, 0, 0), f = dx_v3(0, 1, 0);
+        CHECK(!dx_facing(o, f, dx_v3(0, -1, 0), DX_M99_DOT) && !dx_facing(o, f, dx_v3(0.8f, -0.6f, 0), DX_M99_DOT));
+        CHECK(dx_facing(o, f, dx_v3(0, 1, 0), DX_M99_DOT) && dx_facing(o, f, dx_v3(1, 0, 0), DX_M99_DOT));
+    }
+    /* moved to the room: the log's case, a car 4.9 m from the room that they never left, must not count */
+    CHECK(!dx_arrived(4.9f, 0, 1) && !dx_arrived(2.0f, 0, 1) && dx_arrived(0.5f, 4.8f, 1) && dx_arrived(1.0f, 0.5f, 0) && !dx_arrived(11.8f, 0, 0));
+    {   /* rain, the bay, slide ranks, the voice */
+        CHECK(dx_wash(0.2f, 0.05f, 10) == 0.2f && dx_wash(0.2f, NAN, 10) == 0.2f && dx_wash(0.2f, 1, 0) == 0.2f);
+        CHECK(fabsf(dx_wash(0, 1.0f, 45) - 0.5f) < 1e-4f && fabsf(dx_wash(0, 0.25f, 45) - 0.25f) < 1e-4f);
+        CHECK(dx_wash(0.9f, 1.0f, 60) == 1.0f);
+        CHECK(dx_bag_shallow(30) && dx_bag_shallow(119.9f) && !dx_bag_shallow(120) && dx_bag_shallow(NAN));
+        CHECK(dx_bay_sus(1) == DX_SUS_BAG && dx_bay_sus(3) == DX_SUS_BAG && dx_bay_sus(4) == DX_SUS_BAG_NAMED);
+        CHECK(dx_slide_rank(0) == 0 && dx_slide_rank(4) == 0 && dx_slide_rank(5) == 1 && dx_slide_rank(10) == 2 && dx_slide_rank(99) == 3);
+        CHECK(dx_price(400, 0) == 400 && dx_price(400, 1) == 400 && dx_price(400, 2) == 360 && dx_price(400, 3) == 320);
+        CHECK(dx_price(400, -1) == 400 && dx_price(400, 9) == 320);
+        int same = 0, out = 0;
+        for (uint32_t i = 0; i < 60; i++)
+            for (int last = -1; last < DX_VO_LINES; last++) {
+                const int p = dx_vo_pick(i * 2654435761u, last);
+                same += p == last; out += p < 0 || p >= DX_VO_LINES;
+            }
+        CHECK(same == 0 && out == 0);
+        CHECK(STR_VO_LAST - STR_VO_FIRST + 1 == DX_VO_COUNT * DX_VO_LINES);
+        int longest = 0;
+        for (int l = 0; l < DX_LANG_COUNT; l++) {
+            dx_lang_set(l);
+            for (int i = STR_VO_FIRST; i <= STR_VO_LAST; i++) { const int n = (int)wcslen(S(i)); if (n > longest) longest = n; }
+        }
+        CHECK(longest > 0 && longest <= 90);   /* with its quotes it has to fit the 95 of a message */
+        dx_lang_set(DX_LANG_TR);
+    }
+
     printf("%d/%d tests passed\n", total - fails, total);
     free(MEM);
     return fails ? 1 : 0;
